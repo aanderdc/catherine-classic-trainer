@@ -1,12 +1,13 @@
 import ctypes
 from ctypes import wintypes
-import os
 import struct
+import threading
 import time
+import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - Mod / Trainer sin Cheat Engine (v1.0.2)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.2.5)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -14,10 +15,12 @@ OFF_PUZZLE      = 0x952CE4  # Puzzle*
 OFF_PLAYER0     = 0x95FD64  # pzlPlayer* [0] (Vincent)
 OFF_KARMA_METER = 0x95A8A0  # Karma Meter UI*
 
-# Offsets internos
+# Offsets internos en SaveData
+SAVE_BITFLAG_HI  = 0x08      # Bitflags 0x600..0x6FF
+SAVE_BITFLAG_LO  = 0x41E8    # Bitflags 0x000..0x5FF (y >=0x700)
 SAVE_KARMA_OFF   = 0x42C8    # int32 (0..255, 128=Neutral, <=95 Caos, >=164 Orden)
 SAVE_SCORE_OFF   = 0x44D8    # int32 puntuacion actual del nivel
-PUZZLE_SCORE_OFF = 0x1F8     # int32 puntuacion en Puzzle
+PUZZLE_SCORE_OFF = 0x16C     # int32 puntuacion en Puzzle (NO 0x1F8, que es el contador de tiempo!)
 PLAYER_SCORE_OFF = 0xE4      # int32 puntuacion en Player[0]
 
 PUZZLE_MAPMGR_OFF = 0x30     # pzlMapManager*
@@ -33,10 +36,25 @@ NIOBJ_WORLD_OFF   = 0x88     # m_kWorld.m_Translate (float x, y, z)
 METER_TARGET_OFF  = 0x5C     # int32 target karma
 METER_DIRTY_OFF   = 0x14     # int32 = 1 para refrescar aguja
 
+# Flags de supervivencia y dialogos de los 5 personajes secundarios (lounge/ALIVE.BIN)
+PATRON_FLAGS = [
+    ("Todd",   0x0310, [0x0311, 0x0312, 0x0313, 0x0314]),
+    ("Archie", 0x0320, [0x0321, 0x0322, 0x0323, 0x0324]),
+    ("Daniel", 0x0330, [0x0331, 0x0332, 0x0333, 0x0334]),
+    ("Morgan", 0x0340, [0x0341, 0x0342, 0x0343, 0x0344]),
+    ("Justin", 0x0350, [0x0351, 0x0352, 0x0353, 0x0354]),
+]
+
 BLOCK_SIZE  = 150.0
-GOLD_SCORE  = 500000
+GOLD_SCORE  = 150000
 KARMA_STEP  = 15
-F5_COOLDOWN = 1.2  # segundos minimos entre saltos F5 para evitar crasheos al cargar tramos
+F5_COOLDOWN = 1.2
+MAX_HOP_Y   = 10  # maximo de pisos por salto F5 para no romper el streaming/HUD
+
+# Parche anti-crash en memoria para DrawSprite (exe+0x2CE7F0 -> evita crash 0x2CE831 si ecx es invalido)
+OFF_DRAWSPRITE_FN   = 0x2CE7F0
+OFF_DRAWSPRITE_CAVE = 0x2D2E99  # 32 bytes de padding 0xCC en .text
+PAGE_EXECUTE_READWRITE = 0x40
 
 # ============================================================================
 # Win32 API (compatible 64-bit Python -> 32-bit Catherine.exe)
@@ -48,6 +66,7 @@ user32   = ctypes.WinDLL("user32", use_last_error=True)
 PROCESS_VM_READ           = 0x0010
 PROCESS_VM_WRITE          = 0x0020
 PROCESS_VM_OPERATION      = 0x0008
+PROCESS_SET_INFORMATION   = 0x0200
 PROCESS_QUERY_INFORMATION = 0x0400
 
 TH32CS_SNAPPROCESS  = 0x00000002
@@ -58,17 +77,27 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY    = 0x0312
+WM_QUIT      = 0x0012
 PM_REMOVE    = 0x0001
+GWL_EXSTYLE  = -20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOPMOST    = 0x00000008
 
-VK_F5 = 0x74
-VK_F6 = 0x75
-VK_F7 = 0x76
-VK_F8 = 0x77
+VK_INSERT = 0x2D
+VK_F5     = 0x74
+VK_F6     = 0x75
+VK_F7     = 0x76
+VK_F8     = 0x77
+VK_F9     = 0x78
+VK_F10    = 0x79
 
-HOTKEY_F5 = 1
-HOTKEY_F6 = 2
-HOTKEY_F7 = 3
-HOTKEY_F8 = 4
+HK_F5     = 1
+HK_F6     = 2
+HK_F7     = 3
+HK_F8     = 4
+HK_F9     = 5
+HK_INSERT = 6
+HK_F10    = 7
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -143,6 +172,15 @@ kernel32.WriteProcessMemory.argtypes = [
 ]
 kernel32.WriteProcessMemory.restype = wintypes.BOOL
 
+kernel32.VirtualProtectEx.argtypes = [
+    wintypes.HANDLE, wintypes.LPVOID, ctypes.c_size_t,
+    wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.VirtualProtectEx.restype = wintypes.BOOL
+
+kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+kernel32.SetProcessAffinityMask.restype  = wintypes.BOOL
+
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype  = wintypes.BOOL
 
@@ -154,8 +192,27 @@ user32.PeekMessageW.argtypes = [
 ]
 user32.PeekMessageW.restype = wintypes.BOOL
 
+user32.GetMessageW.argtypes = [
+    ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+]
+user32.GetMessageW.restype = wintypes.BOOL
 
-def beep(freq=900, ms=80):
+user32.PostThreadMessageW.argtypes = [
+    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype  = ctypes.c_long
+
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowLongW.restype  = ctypes.c_long
+
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype  = wintypes.DWORD
+
+
+def beep(freq=900, ms=70):
     try:
         winsound.Beep(freq, ms)
     except Exception:
@@ -167,6 +224,8 @@ class CatherineMemory:
         self.pid = None
         self.handle = None
         self.base = None
+        self.guard_ok = False
+        self.affinity_ok = False
 
     def close(self):
         if self.handle:
@@ -174,6 +233,8 @@ class CatherineMemory:
         self.pid = None
         self.handle = None
         self.base = None
+        self.guard_ok = False
+        self.affinity_ok = False
 
     def attach(self, exe_name="Catherine.exe"):
         self.close()
@@ -187,6 +248,7 @@ class CatherineMemory:
             PROCESS_VM_READ
             | PROCESS_VM_WRITE
             | PROCESS_VM_OPERATION
+            | PROCESS_SET_INFORMATION
             | PROCESS_QUERY_INFORMATION
         )
         handle = kernel32.OpenProcess(access, False, pid)
@@ -195,7 +257,68 @@ class CatherineMemory:
         self.pid = pid
         self.base = base
         self.handle = handle
+        self.guard_ok = self.apply_crash_guard()
+        # Limitar a 4 nucleos (CPU 0-3) para evitar crashes de concurrencia del port de PC
+        self.affinity_ok = bool(kernel32.SetProcessAffinityMask(handle, 0x0F))
         return True
+
+    def apply_crash_guard(self):
+        """Instala una comprobacion 'if (ecx < 0x10000 || ecx >= 0x70000000) return;'
+        en DrawSprite (exe+0x2CE7F0) usando un hueco libre de 32 bytes en exe+0x2D2E99."""
+        fn_addr = self.base + OFF_DRAWSPRITE_FN
+        cave_addr = self.base + OFF_DRAWSPRITE_CAVE
+        orig_head = bytes.fromhex("53 8b dc 83 ec 08")
+        orig_cave = b"\xcc" * 28
+
+        # Calcular saltos relativos exactos
+        rel_to_cave = cave_addr - (fn_addr + 5)
+        head_patch = b"\xe9" + struct.pack("<i", rel_to_cave) + b"\x90"
+
+        # Si ya esta parcheado de una sesion anterior, devolver True
+        cur_head = self.read_bytes(fn_addr, 6)
+        if cur_head == head_patch:
+            return True
+        cur_cave = self.read_bytes(cave_addr, 28)
+        if cur_head != orig_head or cur_cave != orig_cave:
+            return False
+
+        # Cave (28 bytes):
+        #  +0  (6): 81 f9 00 00 01 00  cmp ecx, 0x00010000
+        #  +6  (2): 72 13              jb  +27 (ret)
+        #  +8  (6): 81 f9 00 00 00 70  cmp ecx, 0x70000000
+        #  +14 (2): 73 0b              jae +27 (ret)
+        #  +16 (6): 53 8b dc 83 ec 08  push ebx; mov ebx, esp; sub esp, 8
+        #  +22 (5): e9 <rel_back>      jmp fn_addr + 6
+        #  +27 (1): c3                 ret
+        rel_back = (fn_addr + 6) - (cave_addr + 27)
+        cave_patch = (
+            bytes.fromhex("81 f9 00 00 01 00 72 13 81 f9 00 00 00 70 73 0b 53 8b dc 83 ec 08")
+            + b"\xe9" + struct.pack("<i", rel_back)
+            + b"\xc3"
+        )
+
+        old_p1 = wintypes.DWORD(0)
+        old_p2 = wintypes.DWORD(0)
+        if not kernel32.VirtualProtectEx(
+            self.handle, ctypes.c_void_p(cave_addr), 32,
+            PAGE_EXECUTE_READWRITE, ctypes.byref(old_p1)
+        ):
+            return False
+        if not kernel32.VirtualProtectEx(
+            self.handle, ctypes.c_void_p(fn_addr), 16,
+            PAGE_EXECUTE_READWRITE, ctypes.byref(old_p2)
+        ):
+            dummy = wintypes.DWORD(0)
+            kernel32.VirtualProtectEx(self.handle, ctypes.c_void_p(cave_addr), 32, old_p1.value, ctypes.byref(dummy))
+            return False
+        try:
+            ok1 = self.write_bytes(cave_addr, cave_patch)
+            ok2 = self.write_bytes(fn_addr, head_patch)
+            return ok1 and ok2
+        finally:
+            dummy = wintypes.DWORD(0)
+            kernel32.VirtualProtectEx(self.handle, ctypes.c_void_p(fn_addr), 16, old_p2.value, ctypes.byref(dummy))
+            kernel32.VirtualProtectEx(self.handle, ctypes.c_void_p(cave_addr), 32, old_p1.value, ctypes.byref(dummy))
 
     def is_alive(self):
         if not self.handle or not self.base:
@@ -270,10 +393,77 @@ class CatherineMemory:
         b = self.read_bytes(addr, 4)
         return struct.unpack("<i", b)[0] if b else None
 
+    def write_u32(self, addr, val):
+        return self.write_bytes(addr, struct.pack("<I", val & 0xFFFFFFFF))
+
     def write_i32(self, addr, val):
         return self.write_bytes(addr, struct.pack("<i", val))
 
-    # --- Funciones del juego ---
+    # --- Bitflags del juego ---
+
+    def _bitflag_loc(self, flag_id):
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
+        if not save:
+            return None, None
+        if 0x600 <= flag_id <= 0x6FF:
+            idx = (flag_id - 0x600) >> 5
+            addr = save + SAVE_BITFLAG_HI + idx * 4
+        else:
+            idx = flag_id >> 5
+            addr = save + SAVE_BITFLAG_LO + idx * 4
+        bit = flag_id & 31
+        return addr, bit
+
+    def bit_chk(self, flag_id):
+        addr, bit = self._bitflag_loc(flag_id)
+        if addr is None:
+            return None
+        val = self.read_u32(addr)
+        if val is None:
+            return None
+        return bool(val & (1 << bit))
+
+    def bit_set(self, flag_id, on=True):
+        addr, bit = self._bitflag_loc(flag_id)
+        if addr is None:
+            return False
+        val = self.read_u32(addr)
+        if val is None:
+            return False
+        if on:
+            val |= (1 << bit)
+        else:
+            val &= ~(1 << bit)
+        return self.write_u32(addr, val)
+
+    def get_patrons_status(self):
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
+        if not save:
+            return None
+        saved_count = 0
+        talked_total = 0
+        for _, death_flag, talk_flags in PATRON_FLAGS:
+            dead = self.bit_chk(death_flag)
+            talked = sum(1 for f in talk_flags if self.bit_chk(f))
+            talked_total += talked
+            if not dead and talked == len(talk_flags):
+                saved_count += 1
+        return saved_count, talked_total, len(PATRON_FLAGS) * 4
+
+    def save_all_patrons(self):
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
+        if not save:
+            return False, "Carga una partida primero."
+        ok = True
+        for _, death_flag, talk_flags in PATRON_FLAGS:
+            ok &= self.bit_set(death_flag, False)
+            for f in talk_flags:
+                ok &= self.bit_set(f, True)
+        if ok:
+            return True, "Secundarios salvados (5/5 vivos, 20/20 dialogos)!"
+        return False, "Error al actualizar secundarios."
+
+    # --- Karma, Puntuacion y Teletransporte ---
 
     def get_karma(self):
         save = self.read_u32(self.base + OFF_SAVE_DATA)
@@ -289,12 +479,8 @@ class CatherineMemory:
         if not save:
             return False
         new_val = max(0, min(255, int(new_val)))
-        ok = self.write_i32(save + SAVE_KARMA_OFF, new_val)
-        meter = self.read_u32(self.base + OFF_KARMA_METER)
-        if meter:
-            self.write_i32(meter + METER_TARGET_OFF, new_val)
-            self.write_i32(meter + METER_DIRTY_OFF, 1)
-        return ok
+        # Escribimos solo en SaveData (seguro en cualquier pantalla/puzle sin tocar sprites UI)
+        return self.write_i32(save + SAVE_KARMA_OFF, new_val)
 
     def get_score(self):
         save = self.read_u32(self.base + OFF_SAVE_DATA)
@@ -303,6 +489,9 @@ class CatherineMemory:
         return self.read_i32(save + SAVE_SCORE_OFF)
 
     def set_gold_score(self, score=GOLD_SCORE):
+        _, cells = self.get_loaded_cells()
+        if not cells:
+            return False
         wrote_any = False
         save = self.read_u32(self.base + OFF_SAVE_DATA)
         if save:
@@ -316,7 +505,6 @@ class CatherineMemory:
         return wrote_any
 
     def get_loaded_cells(self):
-        """Devuelve (goal_pos, cells_list) donde cells_list = [(gx, gy, gz, type)]."""
         puzzle = self.read_u32(self.base + OFF_PUZZLE)
         if not puzzle:
             return None, []
@@ -370,7 +558,6 @@ class CatherineMemory:
         player, niobj = self.get_player_ptrs()
         if not player or not niobj:
             return False
-        # La superficie superior del bloque gy esta en (gy + 0.5) * 150.0
         wx = float(gx) * BLOCK_SIZE
         wy = (float(gy) + 0.5) * BLOCK_SIZE
         wz = float(gz) * BLOCK_SIZE
@@ -384,188 +571,476 @@ class CatherineMemory:
 
     def teleport_up_or_goal(self):
         goal, cells = self.get_loaded_cells()
-        if not cells:
-            return False, "No estas dentro de un nivel de torre."
+        if len(cells) < 5:
+            return False, "No estas dentro de un nivel activo."
+        ppos = self.get_player_world_pos()
+        if not ppos:
+            return False, "Vincent no esta listo todavia."
+        pgx = int((ppos[0] + 75.0) / BLOCK_SIZE)
+        pgy = int((ppos[1] + 150.0) / BLOCK_SIZE) - 1
+        pgz = int((ppos[2] + 75.0) / BLOCK_SIZE)
+
         if goal:
             gx, gy, gz = goal
-            # Evitar re-teletransportar si Vincent ya esta encima de la meta (durante la animacion de victoria)
-            ppos = self.get_player_world_pos()
-            if ppos:
-                pgx = int((ppos[0] + 75.0) / BLOCK_SIZE)
-                pgy = int((ppos[1] + 150.0) / BLOCK_SIZE) - 1
-                pgz = int((ppos[2] + 75.0) / BLOCK_SIZE)
-                if (pgx, pgy, pgz) == (gx, gy, gz):
-                    return True, "Ya estas en la casilla final!"
+            if (pgx, pgy, pgz) == (gx, gy, gz):
+                return True, "Ya estas en la casilla final!"
             if self.teleport_to_block(gx, gy, gz):
                 self.set_gold_score(GOLD_SCORE)
-                return True, f"META alcanzada ({gx}, {gy}, {gz}) + Oro activado!"
+                return True, f"META alcanzada ({gx}, {gy}, {gz}) + Oro!"
             return False, "Error al teletransportar a la meta."
 
+        # Evitar la fila limite superior sin terminar de cargar y limitar salto a MAX_HOP_Y
+        max_loaded_y = max(c[1] for c in cells)
+        safe_ceiling = min(max_loaded_y - 1, pgy + MAX_HOP_Y)
         occupied = {(x, y, z) for (x, y, z, _) in cells}
         candidates = [
-            (y, 0 if t == 1 else 1, x, z)
+            (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
             for (x, y, z, t) in cells
-            if (x, y + 1, z) not in occupied
+            if pgy < y <= safe_ceiling and (x, y + 1, z) not in occupied
         ]
         if not candidates:
-            top = max(cells, key=lambda c: c[1])
-            gx, gy, gz = top[0], top[1], top[2]
-        else:
-            candidates.sort(key=lambda c: (-c[0], c[1]))
-            gy, _, gx, gz = candidates[0]
+            # Si no hay bloque en safe_ceiling, buscar cualquier bloque superior seguro
+            candidates = [
+                (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
+                for (x, y, z, t) in cells
+                if y > pgy and (x, y + 1, z) not in occupied
+            ]
+        if not candidates:
+            return False, "Espera un momento a que cargue el siguiente tramo."
+
+        candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+        gy, _, _, gx, gz = candidates[0]
 
         if self.teleport_to_block(gx, gy, gz):
-            return True, f"Subido a lo mas alto cargado (piso {gy}). Pulsa F5 otra vez cuando cargue el siguiente tramo!"
+            return True, f"Subido al piso {gy}. Espera 1s y pulsa F5!"
         return False, "Error al subir a Vincent."
 
 
-def format_karma_bar(karma):
-    if karma is None:
-        return "  [ No disponible - carga una partida ]"
-    if karma <= 95:
-        estado = "CAOS (Rojo)"
-    elif karma >= 164:
-        estado = "ORDEN (Azul)"
-    else:
-        estado = "NEUTRAL"
-    width = 30
-    pos = int(round((karma / 255.0) * width))
-    pos = max(0, min(width, pos))
-    bar = "-" * pos + "|" + "-" * (width - pos)
-    return f"  CAOS [{bar}] ORDEN\n  Valor: {karma}/255  |  Alineacion: {estado}"
+# ============================================================================
+# Overlay Flotante Desplegable (Tkinter, siempre encima del juego)
+# ============================================================================
+class CatherineOverlay:
+    BG      = "#12131d"
+    BG_HDR  = "#1c1f2e"
+    BG_BTN  = "#24283b"
+    BG_HOV  = "#323854"
+    BORDER  = "#434966"
+    GOLD    = "#f5c84b"
+    BLUE    = "#55b4ff"
+    RED     = "#f25f6b"
+    GREEN   = "#5ce08a"
+    TEXT    = "#e6eaf5"
+    MUTED   = "#8e96b0"
 
+    def __init__(self):
+        self.mem = CatherineMemory()
+        self.expanded = True
+        self.last_f5_time = 0.0
+        self.last_msg = "Pulsa INSERT / F10 para desplegar o plegar"
+        self.drag_x = 0
+        self.drag_y = 0
 
-def render_ui(mem, last_msg):
-    os.system("cls")
-    print("=" * 64)
-    print("       CATHERINE CLASSIC - MOD / TRAINER v1.0.2 (SIN CE)")
-    print("=" * 64)
-    if not mem.handle:
-        print("\n  Estado: Esperando a que abras Catherine Classic...")
-        print("  (Abre el juego desde Steam; se conectara solo)\n")
-    else:
-        print(f"\n  Estado: CONECTADO a Catherine.exe (PID {mem.pid})")
-        print("-" * 64)
-        karma = mem.get_karma()
-        print("  KARMA ACTUAL:")
-        print(format_karma_bar(karma))
-        print("-" * 64)
-        score = mem.get_score()
-        goal, cells = mem.get_loaded_cells()
-        ppos = mem.get_player_world_pos()
-        print(f"  Puntuacion del nivel : {score if score is not None else '-'}")
-        if cells:
-            max_y = max(c[1] for c in cells)
-            if goal:
-                print(f"  Nivel detectado      : SI | META LISTA en ({goal[0]}, {goal[1]}, {goal[2]})")
-            else:
-                print(f"  Nivel detectado      : SI | Piso mas alto cargado: {max_y} (meta mas arriba)")
+        self.root = tk.Tk()
+        self.root.title("Catherine Classic Trainer v1.2.5")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.92)
+        self.root.configure(bg=self.BORDER)
+        self.root.geometry("+20+20")
+
+        self.outer = tk.Frame(self.root, bg=self.BG, padx=1, pady=1)
+        self.outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # --- Barra superior desplegable (siempre visible, arrastrable) ---
+        self.header = tk.Frame(self.outer, bg=self.BG_HDR, cursor="fleur")
+        self.header.pack(fill="x")
+
+        self.lbl_title = tk.Label(
+            self.header,
+            text="★ CATHERINE MOD v1.2",
+            bg=self.BG_HDR,
+            fg=self.GOLD,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=5,
+        )
+        self.lbl_title.pack(side="left")
+
+        self.lbl_mini = tk.Label(
+            self.header,
+            text="Esperando...",
+            bg=self.BG_HDR,
+            fg=self.MUTED,
+            font=("Consolas", 8),
+            padx=4,
+        )
+        self.lbl_mini.pack(side="left")
+
+        self.btn_close = tk.Label(
+            self.header,
+            text="✕",
+            bg=self.BG_HDR,
+            fg=self.MUTED,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_close.pack(side="right")
+        self.btn_close.bind("<Button-1>", lambda e: self.on_close())
+
+        self.btn_toggle = tk.Label(
+            self.header,
+            text="▲",
+            bg=self.BG_HDR,
+            fg=self.GOLD,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_toggle.pack(side="right")
+        self.btn_toggle.bind("<Button-1>", lambda e: self.toggle_expand())
+
+        for w in (self.header, self.lbl_title, self.lbl_mini):
+            w.bind("<Button-1>", self._start_drag)
+            w.bind("<B1-Motion>", self._on_drag)
+
+        # --- Cuerpo desplegable ---
+        self.body = tk.Frame(self.outer, bg=self.BG, padx=10, pady=8)
+        self.body.pack(fill="both", expand=True)
+
+        self.lbl_status = tk.Label(
+            self.body,
+            text="Estado: Esperando a Catherine.exe...",
+            bg=self.BG,
+            fg=self.MUTED,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.lbl_status.pack(fill="x", pady=(0, 6))
+
+        # Karma visual
+        self.lbl_karma = tk.Label(
+            self.body,
+            text="Karma: -- / 255",
+            bg=self.BG,
+            fg=self.TEXT,
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_karma.pack(fill="x")
+
+        self.karma_canvas = tk.Canvas(
+            self.body, width=260, height=16, bg=self.BG, highlightthickness=0
+        )
+        self.karma_canvas.pack(fill="x", pady=(2, 6))
+        self._draw_karma_bar(None)
+
+        # Info de nivel y secundarios
+        self.lbl_info = tk.Label(
+            self.body,
+            text="Nivel: --  |  Oro: --\nSecundarios: --/5",
+            bg=self.BG,
+            fg=self.MUTED,
+            font=("Consolas", 8),
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_info.pack(fill="x", pady=(0, 8))
+
+        # Botones interactivos
+        self._add_btn("[F5] Teletransporte a la META (+ Oro)", self.GOLD, self.do_f5)
+        self._add_btn("[F6] Puntuacion Oro (150,000)", self.GOLD, self.do_f6)
+
+        row_k = tk.Frame(self.body, bg=self.BG)
+        row_k.pack(fill="x", pady=2)
+        self._add_btn("[F8] -15 Caos", self.RED, self.do_f8, parent=row_k, side="left", padx=(0, 3))
+        self._add_btn("[F7] +15 Orden", self.BLUE, self.do_f7, parent=row_k, side="right", padx=(3, 0))
+
+        self._add_btn("[F9] Salvar TODOS los secundarios (5/5)", self.GREEN, self.do_f9)
+
+        self.lbl_msg = tk.Label(
+            self.body,
+            text=self.last_msg,
+            bg=self.BG,
+            fg=self.MUTED,
+            font=("Segoe UI", 8),
+            wraplength=260,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_msg.pack(fill="x", pady=(6, 0))
+
+        self.lbl_hint = tk.Label(
+            self.body,
+            text="INSERT / F10: Plegar  •  En pantalla completa usa Sin Bordes",
+            bg=self.BG,
+            fg="#646b87",
+            font=("Segoe UI", 7),
+            anchor="w",
+        )
+        self.lbl_hint.pack(fill="x", pady=(4, 0))
+
+        # Evitar robar el foco del teclado al juego al hacer clic en el overlay
+        self.root.update_idletasks()
+        try:
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+        except Exception:
+            pass
+
+        # Hilo dedicado para RegisterHotKey (asi Tkinter no se traga los WM_HOTKEY)
+        self._closing = False
+        self._hk_thread_id = None
+        self._hk_thread = threading.Thread(target=self._hotkey_loop, daemon=True)
+        self._hk_thread.start()
+
+        self.last_refresh = 0.0
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(100, self._tick)
+
+    def _add_btn(self, text, fg, cmd, parent=None, side=None, padx=0):
+        p = parent or self.body
+        btn = tk.Button(
+            p,
+            text=text,
+            command=cmd,
+            bg=self.BG_BTN,
+            fg=fg,
+            activebackground=self.BG_HOV,
+            activeforeground=fg,
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=4,
+            cursor="hand2",
+            takefocus=0,
+        )
+        if side:
+            btn.pack(side=side, fill="x", expand=True, padx=padx)
         else:
-            print("  Nivel detectado      : NO (en menu / bar / cinematica)")
-        if ppos:
-            print(f"  Posicion de Vincent  : X={ppos[0]:.0f}, Y={ppos[1]:.0f}, Z={ppos[2]:.0f}")
-        print("-" * 64)
-    print("  TECLAS RAPIDAS (funcionan SIN pausar, oiras un pitido):")
-    print("    [F5]  Subir a la cima / Teletransporte a la META (+ Oro)")
-    print("    [F6]  Puntuacion maxima (500000 -> Oro asegurado)")
-    print(f"    [F7]  Karma +{KARMA_STEP} hacia ORDEN (Azul)")
-    print(f"    [F8]  Karma -{KARMA_STEP} hacia CAOS (Rojo)")
-    print("    [Ctrl+C] Salir")
-    print("=" * 64)
-    if last_msg:
-        print(f"  Ultimo evento: {last_msg}")
+            btn.pack(fill="x", pady=2)
+        btn.bind("<Enter>", lambda e: btn.configure(bg=self.BG_HOV))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=self.BG_BTN))
+        return btn
 
+    def _start_drag(self, event):
+        self.drag_x = event.x
+        self.drag_y = event.y
 
-def register_hotkeys():
-    hotkeys = [
-        (HOTKEY_F5, VK_F5),
-        (HOTKEY_F6, VK_F6),
-        (HOTKEY_F7, VK_F7),
-        (HOTKEY_F8, VK_F8),
-    ]
-    registered = []
-    for hk_id, vk in hotkeys:
-        if user32.RegisterHotKey(None, hk_id, MOD_NOREPEAT, vk):
-            registered.append(hk_id)
-    return registered
+    def _on_drag(self, event):
+        x = self.root.winfo_x() + (event.x - self.drag_x)
+        y = self.root.winfo_y() + (event.y - self.drag_y)
+        self.root.geometry(f"+{x}+{y}")
 
+    def toggle_expand(self):
+        self.expanded = not self.expanded
+        if self.expanded:
+            self.body.pack(fill="both", expand=True)
+            self.btn_toggle.configure(text="▲")
+        else:
+            self.body.pack_forget()
+            self.btn_toggle.configure(text="▼")
+        beep(800 if self.expanded else 600, 40)
 
-def unregister_hotkeys(registered):
-    for hk_id in registered:
-        user32.UnregisterHotKey(None, hk_id)
+    def _draw_karma_bar(self, karma):
+        c = self.karma_canvas
+        c.delete("all")
+        w, h = 260, 14
+        steps = 26
+        seg_w = w / steps
+        for i in range(steps):
+            t = i / (steps - 1)
+            r = int(235 * (1 - t) + 65 * t)
+            g = int(75 * (1 - t) + 170 * t)
+            b = int(90 * (1 - t) + 250 * t)
+            c.create_rectangle(
+                i * seg_w, 3, (i + 1) * seg_w + 1, h - 2,
+                fill=f"#{r:02x}{g:02x}{b:02x}", outline=""
+            )
+        c.create_rectangle(0, 3, w - 1, h - 2, outline=self.BORDER)
+        if karma is not None:
+            nx = int((karma / 255.0) * (w - 6)) + 3
+            c.create_rectangle(nx - 2, 0, nx + 2, h, fill="#ffffff", outline="#000000")
 
+    def _hotkey_loop(self):
+        self._hk_thread_id = kernel32.GetCurrentThreadId()
+        hotkeys = [
+            (HK_F5, VK_F5),
+            (HK_F6, VK_F6),
+            (HK_F7, VK_F7),
+            (HK_F8, VK_F8),
+            (HK_F9, VK_F9),
+            (HK_INSERT, VK_INSERT),
+            (HK_F10, VK_F10),
+        ]
+        reg = []
+        for hk_id, vk in hotkeys:
+            if user32.RegisterHotKey(None, hk_id, MOD_NOREPEAT, vk):
+                reg.append(hk_id)
+        msg = MSG()
+        try:
+            while not self._closing:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                if msg.message == WM_HOTKEY:
+                    hk = msg.wParam
+                    try:
+                        self.root.after(0, self._handle_hotkey, hk)
+                    except Exception:
+                        break
+        finally:
+            for hk_id in reg:
+                user32.UnregisterHotKey(None, hk_id)
 
-def main():
-    mem = CatherineMemory()
-    last_msg = "Listo. No hace falta pausar el juego para usar F5-F8."
-    last_draw = 0.0
-    last_f5_time = 0.0
-    registered = register_hotkeys()
-    msg = MSG()
+    def _handle_hotkey(self, hk):
+        if self._closing:
+            return
+        if hk in (HK_INSERT, HK_F10):
+            self.toggle_expand()
+        elif hk == HK_F5:
+            self.do_f5()
+        elif hk == HK_F6:
+            self.do_f6()
+        elif hk == HK_F7:
+            self.do_f7()
+        elif hk == HK_F8:
+            self.do_f8()
+        elif hk == HK_F9:
+            self.do_f9()
+        self.last_refresh = 0.0
 
-    try:
-        while True:
-            if not mem.is_alive():
-                if mem.handle:
-                    mem.close()
-                    last_msg = "Catherine.exe se cerro. Esperando..."
-                if mem.attach("Catherine.exe"):
-                    last_msg = "Conectado a Catherine.exe!"
-                    last_draw = 0.0
+    def _set_msg(self, msg):
+        self.last_msg = msg
+        self.lbl_msg.configure(text=msg)
 
-            while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-                if not mem.handle:
-                    continue
-                hk_id = msg.wParam
-                if hk_id == HOTKEY_F5:
-                    now_f5 = time.time()
-                    if now_f5 - last_f5_time < F5_COOLDOWN:
-                        last_msg = "Espera 1 segundo entre pulsaciones de F5 (proteccion anti-crash)."
-                    else:
-                        last_f5_time = now_f5
-                        ok, last_msg = mem.teleport_up_or_goal()
-                        beep(1200 if ok else 400, 80)
-                elif hk_id == HOTKEY_F6:
-                    if mem.set_gold_score(GOLD_SCORE):
-                        last_msg = f"Puntuacion subida a {GOLD_SCORE} (Oro!)"
-                        beep(1000, 80)
-                    else:
-                        last_msg = "No se pudo cambiar la puntuacion."
-                        beep(400, 80)
-                elif hk_id == HOTKEY_F7:
-                    k = mem.get_karma()
-                    if k is not None:
-                        nk = min(255, k + KARMA_STEP)
-                        mem.set_karma(nk)
-                        last_msg = f"Karma -> {nk}/255 (mas ORDEN)"
-                        beep(900, 60)
-                    else:
-                        last_msg = "Carga una partida primero para cambiar el Karma."
-                        beep(400, 80)
-                elif hk_id == HOTKEY_F8:
-                    k = mem.get_karma()
-                    if k is not None:
-                        nk = max(0, k - KARMA_STEP)
-                        mem.set_karma(nk)
-                        last_msg = f"Karma -> {nk}/255 (mas CAOS)"
-                        beep(700, 60)
-                    else:
-                        last_msg = "Carga una partida primero para cambiar el Karma."
-                        beep(400, 80)
-                last_draw = 0.0
+    # --- Acciones ---
 
+    def do_f5(self):
+        if not self.mem.handle:
+            return
+        now = time.time()
+        if now - self.last_f5_time < F5_COOLDOWN:
+            self._set_msg("Espera 1s entre pulsaciones de F5 (anti-crash).")
+            return
+        self.last_f5_time = now
+        ok, msg = self.mem.teleport_up_or_goal()
+        self._set_msg(msg)
+        beep(1200 if ok else 400, 75)
+
+    def do_f6(self):
+        if not self.mem.handle:
+            return
+        if self.mem.set_gold_score(GOLD_SCORE):
+            self._set_msg(f"Puntuacion subida a {GOLD_SCORE} (Oro!)")
+            beep(1000, 75)
+        else:
+            self._set_msg("No se pudo cambiar la puntuacion.")
+            beep(400, 75)
+
+    def do_f7(self):
+        if not self.mem.handle:
+            return
+        k = self.mem.get_karma()
+        if k is not None:
+            nk = min(255, k + KARMA_STEP)
+            self.mem.set_karma(nk)
+            self._set_msg(f"Karma -> {nk}/255 (mas ORDEN)")
+            beep(950, 55)
+        else:
+            self._set_msg("Carga una partida primero.")
+            beep(400, 75)
+
+    def do_f8(self):
+        if not self.mem.handle:
+            return
+        k = self.mem.get_karma()
+        if k is not None:
+            nk = max(0, k - KARMA_STEP)
+            self.mem.set_karma(nk)
+            self._set_msg(f"Karma -> {nk}/255 (mas CAOS)")
+            beep(700, 55)
+        else:
+            self._set_msg("Carga una partida primero.")
+            beep(400, 75)
+
+    def do_f9(self):
+        if not self.mem.handle:
+            return
+        ok, msg = self.mem.save_all_patrons()
+        self._set_msg(msg)
+        beep(1400 if ok else 400, 90)
+
+    def _refresh_state(self):
+        if not self.mem.is_alive():
+            if self.mem.handle:
+                self.mem.close()
+                self._set_msg("Catherine.exe cerrado. Esperando...")
+            if self.mem.attach("Catherine.exe"):
+                self._set_msg("Conectado a Catherine.exe!")
+
+        if not self.mem.handle:
+            self.lbl_status.configure(text="Estado: Esperando a Catherine.exe...", fg=self.MUTED)
+            self.lbl_mini.configure(text="Esperando...", fg=self.MUTED)
+            self.lbl_karma.configure(text="Karma: -- / 255", fg=self.MUTED)
+            self._draw_karma_bar(None)
+            self.lbl_info.configure(text="Nivel: --  |  Puntos: --\nSecundarios: --/5")
+            return
+
+        g_txt = "Guard:OK" if self.mem.guard_ok else "Guard:OFF"
+        a_txt = "4-Core" if self.mem.affinity_ok else "All-Core"
+        self.lbl_status.configure(text=f"Conectado (PID {self.mem.pid}) | {g_txt} | {a_txt}", fg=self.GREEN)
+        karma = self.mem.get_karma()
+        if karma is not None:
+            if karma <= 95:
+                align, col = "CAOS", self.RED
+            elif karma >= 164:
+                align, col = "ORDEN", self.BLUE
+            else:
+                align, col = "NEUTRAL", self.GOLD
+            self.lbl_karma.configure(text=f"Karma: {karma}/255 ({align})", fg=col)
+            self.lbl_mini.configure(text=f"K:{karma} {align}", fg=col)
+            self._draw_karma_bar(karma)
+        else:
+            self.lbl_karma.configure(text="Karma: carga una partida", fg=self.MUTED)
+            self.lbl_mini.configure(text="Conectado", fg=self.GREEN)
+            self._draw_karma_bar(None)
+
+        score = self.mem.get_score()
+        goal, cells = self.mem.get_loaded_cells()
+        patrons = self.mem.get_patrons_status()
+        lvl_txt = "META LISTA" if goal else (f"Piso {max(c[1] for c in cells)}" if cells else "Fuera de nivel")
+        pat_txt = f"{patrons[0]}/5 ({patrons[1]}/{patrons[2]} dial.)" if patrons else "--/5"
+        self.lbl_info.configure(
+            text=f"Nivel: {lvl_txt}  |  Pts: {score if score is not None else '-'}\nSecundarios a salvo: {pat_txt}"
+        )
+
+    def _tick(self):
+        if self._closing:
+            return
+        try:
             now = time.time()
-            if now - last_draw >= 0.5:
-                render_ui(mem, last_msg)
-                last_draw = now
+            if now - self.last_refresh >= 0.45:
+                self._refresh_state()
+                self.last_refresh = now
+        except Exception:
+            pass
+        self.root.after(100, self._tick)
 
-            time.sleep(0.05)
-    except KeyboardInterrupt:
-        print("\nCerrando trainer...")
-    finally:
-        unregister_hotkeys(registered)
-        mem.close()
+    def on_close(self):
+        self._closing = True
+        if self._hk_thread_id:
+            user32.PostThreadMessageW(self._hk_thread_id, WM_QUIT, 0, 0)
+        self.mem.close()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
 
 
 if __name__ == "__main__":
-    main()
+    CatherineOverlay().run()
