@@ -6,7 +6,7 @@ import time
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - Mod / Trainer sin Cheat Engine (v1.0.1)
+# Catherine Classic (Steam) - Mod / Trainer sin Cheat Engine (v1.0.2)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -33,9 +33,10 @@ NIOBJ_WORLD_OFF   = 0x88     # m_kWorld.m_Translate (float x, y, z)
 METER_TARGET_OFF  = 0x5C     # int32 target karma
 METER_DIRTY_OFF   = 0x14     # int32 = 1 para refrescar aguja
 
-BLOCK_SIZE = 150.0
-GOLD_SCORE = 500000
-KARMA_STEP = 15
+BLOCK_SIZE  = 150.0
+GOLD_SCORE  = 500000
+KARMA_STEP  = 15
+F5_COOLDOWN = 1.2  # segundos minimos entre saltos F5 para evitar crasheos al cargar tramos
 
 # ============================================================================
 # Win32 API (compatible 64-bit Python -> 32-bit Catherine.exe)
@@ -387,6 +388,14 @@ class CatherineMemory:
             return False, "No estas dentro de un nivel de torre."
         if goal:
             gx, gy, gz = goal
+            # Evitar re-teletransportar si Vincent ya esta encima de la meta (durante la animacion de victoria)
+            ppos = self.get_player_world_pos()
+            if ppos:
+                pgx = int((ppos[0] + 75.0) / BLOCK_SIZE)
+                pgy = int((ppos[1] + 150.0) / BLOCK_SIZE) - 1
+                pgz = int((ppos[2] + 75.0) / BLOCK_SIZE)
+                if (pgx, pgy, pgz) == (gx, gy, gz):
+                    return True, "Ya estas en la casilla final!"
             if self.teleport_to_block(gx, gy, gz):
                 self.set_gold_score(GOLD_SCORE)
                 return True, f"META alcanzada ({gx}, {gy}, {gz}) + Oro activado!"
@@ -429,7 +438,7 @@ def format_karma_bar(karma):
 def render_ui(mem, last_msg):
     os.system("cls")
     print("=" * 64)
-    print("       CATHERINE CLASSIC - MOD / TRAINER v1.0.1 (SIN CE)")
+    print("       CATHERINE CLASSIC - MOD / TRAINER v1.0.2 (SIN CE)")
     print("=" * 64)
     if not mem.handle:
         print("\n  Estado: Esperando a que abras Catherine Classic...")
@@ -490,6 +499,7 @@ def main():
     mem = CatherineMemory()
     last_msg = "Listo. No hace falta pausar el juego para usar F5-F8."
     last_draw = 0.0
+    last_f5_time = 0.0
     registered = register_hotkeys()
     msg = MSG()
 
@@ -508,8 +518,13 @@ def main():
                     continue
                 hk_id = msg.wParam
                 if hk_id == HOTKEY_F5:
-                    ok, last_msg = mem.teleport_up_or_goal()
-                    beep(1200 if ok else 400, 80)
+                    now_f5 = time.time()
+                    if now_f5 - last_f5_time < F5_COOLDOWN:
+                        last_msg = "Espera 1 segundo entre pulsaciones de F5 (proteccion anti-crash)."
+                    else:
+                        last_f5_time = now_f5
+                        ok, last_msg = mem.teleport_up_or_goal()
+                        beep(1200 if ok else 400, 80)
                 elif hk_id == HOTKEY_F6:
                     if mem.set_gold_score(GOLD_SCORE):
                         last_msg = f"Puntuacion subida a {GOLD_SCORE} (Oro!)"

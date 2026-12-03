@@ -36,6 +36,7 @@ A lightweight, standalone Python trainer/mod for **Catherine Classic (Steam / PC
 
 ## Changelog
 
+- **v1.0.2**: Added a 1.2s anti-crash cooldown on `F5` (prevents crashing if `F5` is pressed rapidly while a tower chunk is still loading) and prevented re-teleporting once Vincent is already on the Goal tile.
 - **v1.0.1**: Switched global hotkeys from `GetAsyncKeyState` to Windows' official `RegisterHotKey` API and removed the `.bat` wrapper from the release zip to avoid antivirus / VirusTotal false positives.
 - **v1.0.0**: Initial release.
 
