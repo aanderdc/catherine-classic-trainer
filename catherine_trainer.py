@@ -7,7 +7,7 @@ import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.2.5)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.3.2)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -54,7 +54,9 @@ MAX_HOP_Y   = 10  # maximo de pisos por salto F5 para no romper el streaming/HUD
 # Parche anti-crash en memoria para DrawSprite (exe+0x2CE7F0 -> evita crash 0x2CE831 si ecx es invalido)
 OFF_DRAWSPRITE_FN   = 0x2CE7F0
 OFF_DRAWSPRITE_CAVE = 0x2D2E99  # 32 bytes de padding 0xCC en .text
-PAGE_EXECUTE_READWRITE = 0x40
+PAGE_EXECUTE_READWRITE     = 0x40
+NORMAL_PRIORITY_CLASS      = 0x00000020
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 
 # ============================================================================
 # Win32 API (compatible 64-bit Python -> 32-bit Catherine.exe)
@@ -181,6 +183,14 @@ kernel32.VirtualProtectEx.restype = wintypes.BOOL
 kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
 kernel32.SetProcessAffinityMask.restype  = wintypes.BOOL
 
+kernel32.GetProcessAffinityMask.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+]
+kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
+
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetPriorityClass.restype  = wintypes.BOOL
+
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype  = wintypes.BOOL
 
@@ -226,6 +236,8 @@ class CatherineMemory:
         self.base = None
         self.guard_ok = False
         self.affinity_ok = False
+        self.anticrash_enabled = True
+        self._sys_affinity_mask = 0xFF
 
     def close(self):
         if self.handle:
@@ -257,10 +269,30 @@ class CatherineMemory:
         self.pid = pid
         self.base = base
         self.handle = handle
-        self.guard_ok = self.apply_crash_guard()
-        # Limitar a 4 nucleos (CPU 0-3) para evitar crashes de concurrencia del port de PC
-        self.affinity_ok = bool(kernel32.SetProcessAffinityMask(handle, 0x0F))
+        proc_m = ctypes.c_size_t(0)
+        sys_m = ctypes.c_size_t(0)
+        if kernel32.GetProcessAffinityMask(handle, ctypes.byref(proc_m), ctypes.byref(sys_m)):
+            self._sys_affinity_mask = sys_m.value or 0xFF
+        if self.anticrash_enabled:
+            self.set_anticrash(True)
         return True
+
+    def set_anticrash(self, enabled):
+        self.anticrash_enabled = bool(enabled)
+        if not self.handle:
+            return False
+        if enabled:
+            self.guard_ok = self.apply_crash_guard()
+            # 2 nucleos (CPU 0-1) + prioridad alta: maxima estabilidad en el port DX9 de Catherine
+            mask = 0x03 if (self._sys_affinity_mask & 0x03) == 0x03 else self._sys_affinity_mask
+            self.affinity_ok = bool(kernel32.SetProcessAffinityMask(self.handle, mask))
+            kernel32.SetPriorityClass(self.handle, ABOVE_NORMAL_PRIORITY_CLASS)
+            return self.guard_ok or self.affinity_ok
+        else:
+            kernel32.SetProcessAffinityMask(self.handle, self._sys_affinity_mask)
+            kernel32.SetPriorityClass(self.handle, NORMAL_PRIORITY_CLASS)
+            self.affinity_ok = False
+            return True
 
     def apply_crash_guard(self):
         """Instala una comprobacion 'if (ecx < 0x10000 || ecx >= 0x70000000) return;'
@@ -440,28 +472,25 @@ class CatherineMemory:
         save = self.read_u32(self.base + OFF_SAVE_DATA)
         if not save:
             return None
-        saved_count = 0
-        talked_total = 0
-        for _, death_flag, talk_flags in PATRON_FLAGS:
+        alive_count = 0
+        for _, death_flag, _ in PATRON_FLAGS:
             dead = self.bit_chk(death_flag)
-            talked = sum(1 for f in talk_flags if self.bit_chk(f))
-            talked_total += talked
-            if not dead and talked == len(talk_flags):
-                saved_count += 1
-        return saved_count, talked_total, len(PATRON_FLAGS) * 4
+            if not dead:
+                alive_count += 1
+        return alive_count, len(PATRON_FLAGS)
 
     def save_all_patrons(self):
+        """Solo limpia los 5 flags de muerte (0x0310..0x0350 -> 0 = VIVOS).
+        No toca flags de dialogos futuros para no corromper partidas en noches tempranas."""
         save = self.read_u32(self.base + OFF_SAVE_DATA)
         if not save:
-            return False, "Carga una partida primero."
+            return False, "load_first"
         ok = True
-        for _, death_flag, talk_flags in PATRON_FLAGS:
+        for _, death_flag, _ in PATRON_FLAGS:
             ok &= self.bit_set(death_flag, False)
-            for f in talk_flags:
-                ok &= self.bit_set(f, True)
         if ok:
-            return True, "Secundarios salvados (5/5 vivos, 20/20 dialogos)!"
-        return False, "Error al actualizar secundarios."
+            return True, "f9_ok"
+        return False, "f9_err"
 
     # --- Karma, Puntuacion y Teletransporte ---
 
@@ -572,10 +601,10 @@ class CatherineMemory:
     def teleport_up_or_goal(self):
         goal, cells = self.get_loaded_cells()
         if len(cells) < 5:
-            return False, "No estas dentro de un nivel activo."
+            return False, ("tp_no_lvl", {})
         ppos = self.get_player_world_pos()
         if not ppos:
-            return False, "Vincent no esta listo todavia."
+            return False, ("tp_not_ready", {})
         pgx = int((ppos[0] + 75.0) / BLOCK_SIZE)
         pgy = int((ppos[1] + 150.0) / BLOCK_SIZE) - 1
         pgz = int((ppos[2] + 75.0) / BLOCK_SIZE)
@@ -583,13 +612,12 @@ class CatherineMemory:
         if goal:
             gx, gy, gz = goal
             if (pgx, pgy, pgz) == (gx, gy, gz):
-                return True, "Ya estas en la casilla final!"
+                return True, ("tp_at_goal", {})
             if self.teleport_to_block(gx, gy, gz):
                 self.set_gold_score(GOLD_SCORE)
-                return True, f"META alcanzada ({gx}, {gy}, {gz}) + Oro!"
-            return False, "Error al teletransportar a la meta."
+                return True, ("tp_goal_ok", {"gx": gx, "gy": gy, "gz": gz})
+            return False, ("tp_goal_err", {})
 
-        # Evitar la fila limite superior sin terminar de cargar y limitar salto a MAX_HOP_Y
         max_loaded_y = max(c[1] for c in cells)
         safe_ceiling = min(max_loaded_y - 1, pgy + MAX_HOP_Y)
         occupied = {(x, y, z) for (x, y, z, _) in cells}
@@ -599,21 +627,123 @@ class CatherineMemory:
             if pgy < y <= safe_ceiling and (x, y + 1, z) not in occupied
         ]
         if not candidates:
-            # Si no hay bloque en safe_ceiling, buscar cualquier bloque superior seguro
             candidates = [
                 (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
                 for (x, y, z, t) in cells
                 if y > pgy and (x, y + 1, z) not in occupied
             ]
         if not candidates:
-            return False, "Espera un momento a que cargue el siguiente tramo."
+            return False, ("tp_wait_chunk", {})
 
         candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
         gy, _, _, gx, gz = candidates[0]
 
         if self.teleport_to_block(gx, gy, gz):
-            return True, f"Subido al piso {gy}. Espera 1s y pulsa F5!"
-        return False, "Error al subir a Vincent."
+            return True, ("tp_up_ok", {"gy": gy})
+        return False, ("tp_up_err", {})
+
+
+# ============================================================================
+# Traducciones ES / EN
+# ============================================================================
+LANG = {
+    "es": {
+        "title": "★ CATHERINE MOD v1.3",
+        "waiting_mini": "Esperando...",
+        "waiting_status": "Estado: Esperando a Catherine.exe...",
+        "connected": "Conectado",
+        "connected_status": "Conectado (PID {pid}) | {guard} | {aff}",
+        "closed_msg": "Catherine.exe cerrado. Esperando...",
+        "attached_msg": "Conectado a Catherine.exe!",
+        "init_msg": "Pulsa INSERT / F10 para desplegar o plegar",
+        "karma_none": "Karma: carga una partida",
+        "karma_wait": "Karma: -- / 255",
+        "chaos": "CAOS",
+        "order": "ORDEN",
+        "neutral": "NEUTRAL",
+        "goal_ready": "META LISTA",
+        "floor": "Piso {y}",
+        "out_of_level": "Fuera de nivel",
+        "info_wait": "Nivel: --  |  Puntos: --\nSecundarios: --/5",
+        "info_fmt": "Nivel: {lvl}  |  Pts: {pts}\nSecundarios a salvo: {pat}",
+        "dial": "dial.",
+        "btn_f5": "[F5] Teletransporte a la META (+ Oro)",
+        "btn_f6": "[F6] Puntuacion Oro (150,000)",
+        "btn_f8": "[F8] -15 Caos",
+        "btn_f7": "[F7] +15 Orden",
+        "btn_f9": "[F9] Mantener vivos a los secundarios (5/5)",
+        "f9_ok": "Flags de muerte limpiados (5/5 secundarios vivos)!",
+        "btn_ac_on": "Anti-Crash: ON  (Guard + 2-Core + Prio)",
+        "btn_ac_off": "Anti-Crash: OFF  (clic para activar)",
+        "ac_on_msg": "Anti-Crash activado (DrawSprite Guard + 2-Core + Prioridad Alta).",
+        "ac_off_msg": "Anti-Crash desactivado (nucleos y prioridad restaurados).",
+        "hint": "INSERT / F10: Plegar  •  En pantalla completa usa Sin Bordes",
+        "f5_cd": "Espera 1s entre pulsaciones de F5 (anti-crash).",
+        "f6_ok": "Puntuacion subida a {score} (Oro!)",
+        "f6_err": "Entra en un nivel primero para cambiar los puntos.",
+        "f7_ok": "Karma -> {k}/255 (mas ORDEN)",
+        "f8_ok": "Karma -> {k}/255 (mas CAOS)",
+        "load_first": "Carga una partida primero.",
+        "f9_err": "Error al actualizar secundarios.",
+        "tp_no_lvl": "No estas dentro de un nivel activo.",
+        "tp_not_ready": "Vincent no esta listo todavia.",
+        "tp_at_goal": "Ya estas en la casilla final!",
+        "tp_goal_ok": "META alcanzada ({gx}, {gy}, {gz}) + Oro!",
+        "tp_goal_err": "Error al teletransportar a la meta.",
+        "tp_wait_chunk": "Espera un momento a que cargue el siguiente tramo.",
+        "tp_up_ok": "Subido al piso {gy}. Espera 1s y pulsa F5!",
+        "tp_up_err": "Error al subir a Vincent.",
+        "toggle_btn": "EN",
+    },
+    "en": {
+        "title": "★ CATHERINE MOD v1.3",
+        "waiting_mini": "Waiting...",
+        "waiting_status": "Status: Waiting for Catherine.exe...",
+        "connected": "Connected",
+        "connected_status": "Connected (PID {pid}) | {guard} | {aff}",
+        "closed_msg": "Catherine.exe closed. Waiting...",
+        "attached_msg": "Attached to Catherine.exe!",
+        "init_msg": "Press INSERT / F10 to expand or collapse",
+        "karma_none": "Karma: load a save first",
+        "karma_wait": "Karma: -- / 255",
+        "chaos": "CHAOS",
+        "order": "ORDER",
+        "neutral": "NEUTRAL",
+        "goal_ready": "GOAL READY",
+        "floor": "Floor {y}",
+        "out_of_level": "Not in stage",
+        "info_wait": "Stage: --  |  Score: --\nPatrons saved: --/5",
+        "info_fmt": "Stage: {lvl}  |  Score: {pts}\nPatrons saved: {pat}",
+        "dial": "talks",
+        "btn_f5": "[F5] Teleport to GOAL (+ Gold)",
+        "btn_f6": "[F6] Gold Score (150,000)",
+        "btn_f8": "[F8] -15 Chaos",
+        "btn_f7": "[F7] +15 Order",
+        "btn_f9": "[F9] Keep All Patrons Alive (5/5)",
+        "f9_ok": "Death flags cleared (5/5 patrons alive)!",
+        "btn_ac_on": "Anti-Crash: ON  (Guard + 2-Core + Prio)",
+        "btn_ac_off": "Anti-Crash: OFF  (click to enable)",
+        "ac_on_msg": "Anti-Crash enabled (DrawSprite Guard + 2-Core + High Priority).",
+        "ac_off_msg": "Anti-Crash disabled (CPU affinity & priority restored).",
+        "hint": "INSERT / F10: Collapse  •  Use Borderless Windowed in-game",
+        "f5_cd": "Wait 1s between F5 presses (anti-crash guard).",
+        "f6_ok": "Score set to {score} (Gold!)",
+        "f6_err": "Enter a puzzle stage first to set score.",
+        "f7_ok": "Karma -> {k}/255 (more ORDER)",
+        "f8_ok": "Karma -> {k}/255 (more CHAOS)",
+        "load_first": "Load a save file first.",
+        "f9_err": "Failed to update patron flags.",
+        "tp_no_lvl": "You are not inside an active puzzle stage.",
+        "tp_not_ready": "Vincent is not ready yet.",
+        "tp_at_goal": "Already standing on the Goal tile!",
+        "tp_goal_ok": "GOAL reached ({gx}, {gy}, {gz}) + Gold!",
+        "tp_goal_err": "Failed to teleport to the Goal.",
+        "tp_wait_chunk": "Wait a moment for the next tower chunk to load.",
+        "tp_up_ok": "Climbed to floor {gy}. Wait 1s and press F5!",
+        "tp_up_err": "Failed to teleport Vincent.",
+        "toggle_btn": "ES",
+    },
+}
 
 
 # ============================================================================
@@ -634,14 +764,15 @@ class CatherineOverlay:
 
     def __init__(self):
         self.mem = CatherineMemory()
+        self.lang = "es"
         self.expanded = True
         self.last_f5_time = 0.0
-        self.last_msg = "Pulsa INSERT / F10 para desplegar o plegar"
+        self.last_msg = self.t("init_msg")
         self.drag_x = 0
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.2.5")
+        self.root.title("Catherine Classic Trainer v1.3.0")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
@@ -657,7 +788,7 @@ class CatherineOverlay:
 
         self.lbl_title = tk.Label(
             self.header,
-            text="★ CATHERINE MOD v1.2",
+            text=self.t("title"),
             bg=self.BG_HDR,
             fg=self.GOLD,
             font=("Segoe UI", 9, "bold"),
@@ -668,7 +799,7 @@ class CatherineOverlay:
 
         self.lbl_mini = tk.Label(
             self.header,
-            text="Esperando...",
+            text=self.t("waiting_mini"),
             bg=self.BG_HDR,
             fg=self.MUTED,
             font=("Consolas", 8),
@@ -682,7 +813,7 @@ class CatherineOverlay:
             bg=self.BG_HDR,
             fg=self.MUTED,
             font=("Segoe UI", 9, "bold"),
-            padx=8,
+            padx=7,
             pady=4,
             cursor="hand2",
         )
@@ -695,12 +826,25 @@ class CatherineOverlay:
             bg=self.BG_HDR,
             fg=self.GOLD,
             font=("Segoe UI", 9, "bold"),
-            padx=8,
+            padx=6,
             pady=4,
             cursor="hand2",
         )
         self.btn_toggle.pack(side="right")
         self.btn_toggle.bind("<Button-1>", lambda e: self.toggle_expand())
+
+        self.btn_lang = tk.Label(
+            self.header,
+            text=self.t("toggle_btn"),
+            bg=self.BG_BTN,
+            fg=self.BLUE,
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self.btn_lang.pack(side="right", padx=(4, 2), pady=3)
+        self.btn_lang.bind("<Button-1>", lambda e: self.toggle_lang())
 
         for w in (self.header, self.lbl_title, self.lbl_mini):
             w.bind("<Button-1>", self._start_drag)
@@ -712,7 +856,7 @@ class CatherineOverlay:
 
         self.lbl_status = tk.Label(
             self.body,
-            text="Estado: Esperando a Catherine.exe...",
+            text=self.t("waiting_status"),
             bg=self.BG,
             fg=self.MUTED,
             font=("Segoe UI", 8, "bold"),
@@ -723,7 +867,7 @@ class CatherineOverlay:
         # Karma visual
         self.lbl_karma = tk.Label(
             self.body,
-            text="Karma: -- / 255",
+            text=self.t("karma_wait"),
             bg=self.BG,
             fg=self.TEXT,
             font=("Consolas", 9, "bold"),
@@ -740,7 +884,7 @@ class CatherineOverlay:
         # Info de nivel y secundarios
         self.lbl_info = tk.Label(
             self.body,
-            text="Nivel: --  |  Oro: --\nSecundarios: --/5",
+            text=self.t("info_wait"),
             bg=self.BG,
             fg=self.MUTED,
             font=("Consolas", 8),
@@ -750,15 +894,16 @@ class CatherineOverlay:
         self.lbl_info.pack(fill="x", pady=(0, 8))
 
         # Botones interactivos
-        self._add_btn("[F5] Teletransporte a la META (+ Oro)", self.GOLD, self.do_f5)
-        self._add_btn("[F6] Puntuacion Oro (150,000)", self.GOLD, self.do_f6)
+        self.btn_f5 = self._add_btn(self.t("btn_f5"), self.GOLD, self.do_f5)
+        self.btn_f6 = self._add_btn(self.t("btn_f6"), self.GOLD, self.do_f6)
 
         row_k = tk.Frame(self.body, bg=self.BG)
         row_k.pack(fill="x", pady=2)
-        self._add_btn("[F8] -15 Caos", self.RED, self.do_f8, parent=row_k, side="left", padx=(0, 3))
-        self._add_btn("[F7] +15 Orden", self.BLUE, self.do_f7, parent=row_k, side="right", padx=(3, 0))
+        self.btn_f8 = self._add_btn(self.t("btn_f8"), self.RED, self.do_f8, parent=row_k, side="left", padx=(0, 3))
+        self.btn_f7 = self._add_btn(self.t("btn_f7"), self.BLUE, self.do_f7, parent=row_k, side="right", padx=(3, 0))
 
-        self._add_btn("[F9] Salvar TODOS los secundarios (5/5)", self.GREEN, self.do_f9)
+        self.btn_f9 = self._add_btn(self.t("btn_f9"), self.GREEN, self.do_f9)
+        self.btn_ac = self._add_btn(self.t("btn_ac_on"), self.GREEN, self.toggle_anticrash)
 
         self.lbl_msg = tk.Label(
             self.body,
@@ -774,7 +919,7 @@ class CatherineOverlay:
 
         self.lbl_hint = tk.Label(
             self.body,
-            text="INSERT / F10: Plegar  •  En pantalla completa usa Sin Bordes",
+            text=self.t("hint"),
             bg=self.BG,
             fg="#646b87",
             font=("Segoe UI", 7),
@@ -835,6 +980,24 @@ class CatherineOverlay:
         x = self.root.winfo_x() + (event.x - self.drag_x)
         y = self.root.winfo_y() + (event.y - self.drag_y)
         self.root.geometry(f"+{x}+{y}")
+
+    def t(self, key, **kw):
+        return LANG[self.lang][key].format(**kw)
+
+    def toggle_lang(self):
+        self.lang = "en" if self.lang == "es" else "es"
+        self.btn_lang.configure(text=self.t("toggle_btn"))
+        self.lbl_title.configure(text=self.t("title"))
+        self.btn_f5.configure(text=self.t("btn_f5"))
+        self.btn_f6.configure(text=self.t("btn_f6"))
+        self.btn_f7.configure(text=self.t("btn_f7"))
+        self.btn_f8.configure(text=self.t("btn_f8"))
+        self.btn_f9.configure(text=self.t("btn_f9"))
+        self._update_ac_btn()
+        self.lbl_hint.configure(text=self.t("hint"))
+        self._set_msg(self.t("init_msg"))
+        self._refresh_state()
+        beep(850, 35)
 
     def toggle_expand(self):
         self.expanded = not self.expanded
@@ -925,10 +1088,14 @@ class CatherineOverlay:
             return
         now = time.time()
         if now - self.last_f5_time < F5_COOLDOWN:
-            self._set_msg("Espera 1s entre pulsaciones de F5 (anti-crash).")
+            self._set_msg(self.t("f5_cd"))
             return
         self.last_f5_time = now
-        ok, msg = self.mem.teleport_up_or_goal()
+        ok, key_or_msg = self.mem.teleport_up_or_goal()
+        if isinstance(key_or_msg, tuple):
+            msg = self.t(key_or_msg[0], **key_or_msg[1])
+        else:
+            msg = key_or_msg
         self._set_msg(msg)
         beep(1200 if ok else 400, 75)
 
@@ -936,10 +1103,10 @@ class CatherineOverlay:
         if not self.mem.handle:
             return
         if self.mem.set_gold_score(GOLD_SCORE):
-            self._set_msg(f"Puntuacion subida a {GOLD_SCORE} (Oro!)")
+            self._set_msg(self.t("f6_ok", score=GOLD_SCORE))
             beep(1000, 75)
         else:
-            self._set_msg("No se pudo cambiar la puntuacion.")
+            self._set_msg(self.t("f6_err"))
             beep(400, 75)
 
     def do_f7(self):
@@ -949,10 +1116,10 @@ class CatherineOverlay:
         if k is not None:
             nk = min(255, k + KARMA_STEP)
             self.mem.set_karma(nk)
-            self._set_msg(f"Karma -> {nk}/255 (mas ORDEN)")
+            self._set_msg(self.t("f7_ok", k=nk))
             beep(950, 55)
         else:
-            self._set_msg("Carga una partida primero.")
+            self._set_msg(self.t("load_first"))
             beep(400, 75)
 
     def do_f8(self):
@@ -962,16 +1129,31 @@ class CatherineOverlay:
         if k is not None:
             nk = max(0, k - KARMA_STEP)
             self.mem.set_karma(nk)
-            self._set_msg(f"Karma -> {nk}/255 (mas CAOS)")
+            self._set_msg(self.t("f8_ok", k=nk))
             beep(700, 55)
         else:
-            self._set_msg("Carga una partida primero.")
+            self._set_msg(self.t("load_first"))
             beep(400, 75)
+
+    def _update_ac_btn(self):
+        if self.mem.anticrash_enabled:
+            self.btn_ac.configure(text=self.t("btn_ac_on"), fg=self.GREEN, activeforeground=self.GREEN)
+        else:
+            self.btn_ac.configure(text=self.t("btn_ac_off"), fg=self.MUTED, activeforeground=self.MUTED)
+
+    def toggle_anticrash(self):
+        new_state = not self.mem.anticrash_enabled
+        self.mem.set_anticrash(new_state)
+        self._update_ac_btn()
+        self._set_msg(self.t("ac_on_msg" if new_state else "ac_off_msg"))
+        self._refresh_state()
+        beep(1100 if new_state else 550, 60)
 
     def do_f9(self):
         if not self.mem.handle:
             return
-        ok, msg = self.mem.save_all_patrons()
+        ok, key_or_msg = self.mem.save_all_patrons()
+        msg = self.t(key_or_msg) if key_or_msg in LANG[self.lang] else key_or_msg
         self._set_msg(msg)
         beep(1400 if ok else 400, 90)
 
@@ -979,44 +1161,52 @@ class CatherineOverlay:
         if not self.mem.is_alive():
             if self.mem.handle:
                 self.mem.close()
-                self._set_msg("Catherine.exe cerrado. Esperando...")
+                self._set_msg(self.t("closed_msg"))
             if self.mem.attach("Catherine.exe"):
-                self._set_msg("Conectado a Catherine.exe!")
+                self._set_msg(self.t("attached_msg"))
 
         if not self.mem.handle:
-            self.lbl_status.configure(text="Estado: Esperando a Catherine.exe...", fg=self.MUTED)
-            self.lbl_mini.configure(text="Esperando...", fg=self.MUTED)
-            self.lbl_karma.configure(text="Karma: -- / 255", fg=self.MUTED)
+            self.lbl_status.configure(text=self.t("waiting_status"), fg=self.MUTED)
+            self.lbl_mini.configure(text=self.t("waiting_mini"), fg=self.MUTED)
+            self.lbl_karma.configure(text=self.t("karma_wait"), fg=self.MUTED)
             self._draw_karma_bar(None)
-            self.lbl_info.configure(text="Nivel: --  |  Puntos: --\nSecundarios: --/5")
+            self.lbl_info.configure(text=self.t("info_wait"))
             return
 
         g_txt = "Guard:OK" if self.mem.guard_ok else "Guard:OFF"
-        a_txt = "4-Core" if self.mem.affinity_ok else "All-Core"
-        self.lbl_status.configure(text=f"Conectado (PID {self.mem.pid}) | {g_txt} | {a_txt}", fg=self.GREEN)
+        a_txt = "2-Core" if self.mem.affinity_ok else "All-Core"
+        self.lbl_status.configure(
+            text=self.t("connected_status", pid=self.mem.pid, guard=g_txt, aff=a_txt),
+            fg=self.GREEN,
+        )
         karma = self.mem.get_karma()
         if karma is not None:
             if karma <= 95:
-                align, col = "CAOS", self.RED
+                align, col = self.t("chaos"), self.RED
             elif karma >= 164:
-                align, col = "ORDEN", self.BLUE
+                align, col = self.t("order"), self.BLUE
             else:
-                align, col = "NEUTRAL", self.GOLD
+                align, col = self.t("neutral"), self.GOLD
             self.lbl_karma.configure(text=f"Karma: {karma}/255 ({align})", fg=col)
             self.lbl_mini.configure(text=f"K:{karma} {align}", fg=col)
             self._draw_karma_bar(karma)
         else:
-            self.lbl_karma.configure(text="Karma: carga una partida", fg=self.MUTED)
-            self.lbl_mini.configure(text="Conectado", fg=self.GREEN)
+            self.lbl_karma.configure(text=self.t("karma_none"), fg=self.MUTED)
+            self.lbl_mini.configure(text=self.t("connected"), fg=self.GREEN)
             self._draw_karma_bar(None)
 
         score = self.mem.get_score()
         goal, cells = self.mem.get_loaded_cells()
         patrons = self.mem.get_patrons_status()
-        lvl_txt = "META LISTA" if goal else (f"Piso {max(c[1] for c in cells)}" if cells else "Fuera de nivel")
-        pat_txt = f"{patrons[0]}/5 ({patrons[1]}/{patrons[2]} dial.)" if patrons else "--/5"
+        if goal:
+            lvl_txt = self.t("goal_ready")
+        elif cells:
+            lvl_txt = self.t("floor", y=max(c[1] for c in cells))
+        else:
+            lvl_txt = self.t("out_of_level")
+        pat_txt = f"{patrons[0]}/{patrons[1]}" if patrons else "--/5"
         self.lbl_info.configure(
-            text=f"Nivel: {lvl_txt}  |  Pts: {score if score is not None else '-'}\nSecundarios a salvo: {pat_txt}"
+            text=self.t("info_fmt", lvl=lvl_txt, pts=(score if score is not None else "-"), pat=pat_txt)
         )
 
     def _tick(self):

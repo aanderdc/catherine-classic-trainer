@@ -1,17 +1,20 @@
-# Catherine Classic - In-Game Overlay Trainer (Teleport, Gold, Karma & Save Patrons)
+# Catherine Classic - In-Game Overlay Trainer (Teleport, Gold, Karma & Patrons)
+
+> **⚠️ Beta / Testing Phase:** This trainer is still in active testing. Always keep a backup of your `SaveGame.bin` (`%APPDATA%\TheEccentricApe\Catherine\SaveGame.bin`) and use multiple save slots. Feedback and bug reports are very welcome!
 
 A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Classic (Steam / PC)** — **no Cheat Engine required**.
 
 ## Features
 
 - **Collapsible Floating In-Game Overlay (`INSERT` / `F10` or click `▲ / ▼`)**: Stays on top of the game (use Borderless/Windowed mode), draggable, non-focus-stealing (`WS_EX_NOACTIVATE`), with clickable buttons AND global hotkeys.
+- **Instant Language Toggle (`EN / ES`)**: Switch the entire trainer interface between English and Spanish with one click.
 - **Teleport to Goal (`F5`)**: Safely climbs loaded tower chunks and teleports Vincent straight onto the stage's Goal tile (+ Gold score automatically). Includes anti-crash cooldown & safe hop ceiling.
 - **Instant Gold Score (`F6`)**: Sets the current stage score to `150,000` to guarantee a Gold Prize.
 - **Live Karma Meter (`F7` / `F8`)**: Displays your exact Karma value (`0–255`, Chaos / Neutral / Order) with a live visual bar and lets you shift it anytime:
   - `F7` → `+15` toward **Order (Blue)**
   - `F8` → `-15` toward **Chaos (Red)**
-- **Save All Secondary Characters (`F9`)**: Marks all 20 key Stray Sheep bar/landing dialogues as completed and clears all 5 death flags (Todd, Archie, Daniel, Morgan, Justin) so nobody dies and you can unlock their individual survival achievements + *Everyday Hero*.
-- **Built-in Stability Fixes**: Automatically applies a `DrawSprite` invalid-pointer guard and limits `Catherine.exe` to 4 CPU cores (`CPU 0–3`) to reduce modern multi-core port crashes.
+- **Keep All Patrons Alive (`F9`)**: Safely clears all 5 death flags (Todd, Archie, Daniel, Morgan, Justin) without touching future-night dialogue flags.
+- **Built-in Anti-Crash Toggle**: One-click toggle (enabled by default) that applies a `DrawSprite` invalid-pointer guard, limits `Catherine.exe` to 2 CPU cores (`CPU 0–1`), and sets `ABOVE_NORMAL` process priority.
 - **Zero external dependencies**: 100% open-source Python standard library (`ctypes` + `tkinter`).
 
 ## Requirements
@@ -33,11 +36,12 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 | `F6` | Set stage score to `150,000` (Gold Prize) |
 | `F7` | Karma `+15` (Order / Blue) |
 | `F8` | Karma `-15` (Chaos / Red) |
-| `F9` | Save all 5 secondary characters (marks all 20 bar/landing dialogues + clears death flags) |
+| `F9` | Clear all 5 patron death flags (keep all secondary characters alive) |
 
 ## Changelog
 
-- **v1.2.5**: Added collapsible floating in-game overlay (`INSERT`/`F10`, non-focus-stealing, dedicated hotkey thread), `F9` Save All Secondary Characters (Todd/Archie/Daniel/Morgan/Justin + live `X/5` counter), fixed `PUZZLE_SCORE_OFF` (`0x16C`), added `DrawSprite` invalid-pointer guard, and automatic 4-core CPU affinity limit.
+- **v1.3.2**: Added `EN / ES` language toggle, one-click `Anti-Crash` toggle (`DrawSprite` guard + 2-Core CPU affinity + Above Normal priority), and made `F9` safer (clears only the 5 death flags without modifying future-night dialogue flags).
+- **v1.2.5**: Added collapsible floating in-game overlay (`INSERT`/`F10`), `F9`, fixed `PUZZLE_SCORE_OFF` (`0x16C`), `DrawSprite` guard, and 4-core affinity.
 - **v1.0.2**: Added 1.2s anti-crash cooldown on `F5` and goal-state guard.
 - **v1.0.1**: Switched global hotkeys to Windows' official `RegisterHotKey` API and removed `.bat` wrapper from release zip.
 - **v1.0.0**: Initial release.
@@ -48,7 +52,7 @@ Game trainers use standard Windows memory APIs (`ReadProcessMemory` / `WriteProc
 
 ## Disclaimer
 
-For **single-player / offline use only**. Use at your own risk and back up your save files if desired.
+For **single-player / offline use only**. Still in beta/testing — use at your own risk and back up your save files.
 
 ## License
 
