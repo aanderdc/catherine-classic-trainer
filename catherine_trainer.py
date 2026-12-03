@@ -6,7 +6,7 @@ import time
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - Mod / Trainer sin Cheat Engine
+# Catherine Classic (Steam) - Mod / Trainer sin Cheat Engine (v1.0.1)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -39,6 +39,7 @@ KARMA_STEP = 15
 
 # ============================================================================
 # Win32 API (compatible 64-bit Python -> 32-bit Catherine.exe)
+# Usa RegisterHotKey (API oficial de Windows para atajos globales)
 # ============================================================================
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32   = ctypes.WinDLL("user32", use_last_error=True)
@@ -54,10 +55,19 @@ TH32CS_SNAPMODULE32 = 0x00000010
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY    = 0x0312
+PM_REMOVE    = 0x0001
+
 VK_F5 = 0x74
 VK_F6 = 0x75
 VK_F7 = 0x76
 VK_F8 = 0x77
+
+HOTKEY_F5 = 1
+HOTKEY_F6 = 2
+HOTKEY_F7 = 3
+HOTKEY_F8 = 4
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -87,6 +97,17 @@ class MODULEENTRY32W(ctypes.Structure):
         ("hModule", wintypes.HMODULE),
         ("szModule", wintypes.WCHAR * 256),
         ("szExePath", wintypes.WCHAR * 260),
+    ]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
     ]
 
 
@@ -121,8 +142,16 @@ kernel32.WriteProcessMemory.argtypes = [
 ]
 kernel32.WriteProcessMemory.restype = wintypes.BOOL
 
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype  = ctypes.c_short
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype  = wintypes.BOOL
+
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype  = wintypes.BOOL
+
+user32.PeekMessageW.argtypes = [
+    ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT
+]
+user32.PeekMessageW.restype = wintypes.BOOL
 
 
 def beep(freq=900, ms=80):
@@ -363,8 +392,6 @@ class CatherineMemory:
                 return True, f"META alcanzada ({gx}, {gy}, {gz}) + Oro activado!"
             return False, "Error al teletransportar a la meta."
 
-        # La meta aun no ha cargado (el juego carga la torre por tramos).
-        # Buscamos el bloque solido mas alto con espacio libre encima para subir de golpe.
         occupied = {(x, y, z) for (x, y, z, _) in cells}
         candidates = [
             (y, 0 if t == 1 else 1, x, z)
@@ -372,7 +399,6 @@ class CatherineMemory:
             if (x, y + 1, z) not in occupied
         ]
         if not candidates:
-            # Fallback: bloque mas alto
             top = max(cells, key=lambda c: c[1])
             gx, gy, gz = top[0], top[1], top[2]
         else:
@@ -403,7 +429,7 @@ def format_karma_bar(karma):
 def render_ui(mem, last_msg):
     os.system("cls")
     print("=" * 64)
-    print("         CATHERINE CLASSIC - MOD / TRAINER (SIN CE)")
+    print("       CATHERINE CLASSIC - MOD / TRAINER v1.0.1 (SIN CE)")
     print("=" * 64)
     if not mem.handle:
         print("\n  Estado: Esperando a que abras Catherine Classic...")
@@ -441,11 +467,31 @@ def render_ui(mem, last_msg):
         print(f"  Ultimo evento: {last_msg}")
 
 
+def register_hotkeys():
+    hotkeys = [
+        (HOTKEY_F5, VK_F5),
+        (HOTKEY_F6, VK_F6),
+        (HOTKEY_F7, VK_F7),
+        (HOTKEY_F8, VK_F8),
+    ]
+    registered = []
+    for hk_id, vk in hotkeys:
+        if user32.RegisterHotKey(None, hk_id, MOD_NOREPEAT, vk):
+            registered.append(hk_id)
+    return registered
+
+
+def unregister_hotkeys(registered):
+    for hk_id in registered:
+        user32.UnregisterHotKey(None, hk_id)
+
+
 def main():
     mem = CatherineMemory()
     last_msg = "Listo. No hace falta pausar el juego para usar F5-F8."
-    key_was_down = {VK_F5: False, VK_F6: False, VK_F7: False, VK_F8: False}
     last_draw = 0.0
+    registered = register_hotkeys()
+    msg = MSG()
 
     try:
         while True:
@@ -457,42 +503,41 @@ def main():
                     last_msg = "Conectado a Catherine.exe!"
                     last_draw = 0.0
 
-            if mem.handle:
-                for vk in (VK_F5, VK_F6, VK_F7, VK_F8):
-                    is_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-                    if is_down and not key_was_down[vk]:
-                        if vk == VK_F5:
-                            ok, last_msg = mem.teleport_up_or_goal()
-                            beep(1200 if ok else 400, 80)
-                        elif vk == VK_F6:
-                            if mem.set_gold_score(GOLD_SCORE):
-                                last_msg = f"Puntuacion subida a {GOLD_SCORE} (Oro!)"
-                                beep(1000, 80)
-                            else:
-                                last_msg = "No se pudo cambiar la puntuacion."
-                                beep(400, 80)
-                        elif vk == VK_F7:
-                            k = mem.get_karma()
-                            if k is not None:
-                                nk = min(255, k + KARMA_STEP)
-                                mem.set_karma(nk)
-                                last_msg = f"Karma -> {nk}/255 (mas ORDEN)"
-                                beep(900, 60)
-                            else:
-                                last_msg = "Carga una partida primero para cambiar el Karma."
-                                beep(400, 80)
-                        elif vk == VK_F8:
-                            k = mem.get_karma()
-                            if k is not None:
-                                nk = max(0, k - KARMA_STEP)
-                                mem.set_karma(nk)
-                                last_msg = f"Karma -> {nk}/255 (mas CAOS)"
-                                beep(700, 60)
-                            else:
-                                last_msg = "Carga una partida primero para cambiar el Karma."
-                                beep(400, 80)
-                        last_draw = 0.0
-                    key_was_down[vk] = is_down
+            while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+                if not mem.handle:
+                    continue
+                hk_id = msg.wParam
+                if hk_id == HOTKEY_F5:
+                    ok, last_msg = mem.teleport_up_or_goal()
+                    beep(1200 if ok else 400, 80)
+                elif hk_id == HOTKEY_F6:
+                    if mem.set_gold_score(GOLD_SCORE):
+                        last_msg = f"Puntuacion subida a {GOLD_SCORE} (Oro!)"
+                        beep(1000, 80)
+                    else:
+                        last_msg = "No se pudo cambiar la puntuacion."
+                        beep(400, 80)
+                elif hk_id == HOTKEY_F7:
+                    k = mem.get_karma()
+                    if k is not None:
+                        nk = min(255, k + KARMA_STEP)
+                        mem.set_karma(nk)
+                        last_msg = f"Karma -> {nk}/255 (mas ORDEN)"
+                        beep(900, 60)
+                    else:
+                        last_msg = "Carga una partida primero para cambiar el Karma."
+                        beep(400, 80)
+                elif hk_id == HOTKEY_F8:
+                    k = mem.get_karma()
+                    if k is not None:
+                        nk = max(0, k - KARMA_STEP)
+                        mem.set_karma(nk)
+                        last_msg = f"Karma -> {nk}/255 (mas CAOS)"
+                        beep(700, 60)
+                    else:
+                        last_msg = "Carga una partida primero para cambiar el Karma."
+                        beep(400, 80)
+                last_draw = 0.0
 
             now = time.time()
             if now - last_draw >= 0.5:
@@ -503,6 +548,7 @@ def main():
     except KeyboardInterrupt:
         print("\nCerrando trainer...")
     finally:
+        unregister_hotkeys(registered)
         mem.close()
 
 

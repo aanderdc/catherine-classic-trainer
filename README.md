@@ -9,8 +9,8 @@ A lightweight, standalone Python trainer/mod for **Catherine Classic (Steam / PC
 - **Live Karma Meter (`F7` / `F8`)**: Displays your exact Karma value (`0–255`, Chaos / Neutral / Order) in real time and lets you shift it anytime:
   - `F7` → `+15` toward **Order (Blue)**
   - `F8` → `-15` toward **Chaos (Red)**
-- **No Alt+Tab / Pause needed**: Global hotkeys work while playing in fullscreen, with a subtle audio beep confirming each action.
-- **Zero external dependencies**: Uses only Python's standard library (`ctypes` + Win32 API).
+- **No Alt+Tab / Pause needed**: Uses Windows' official `RegisterHotKey` API with a subtle audio beep confirming each action.
+- **Zero external dependencies**: 100% open-source Python standard library (`ctypes` + Win32 API).
 
 ## Requirements
 
@@ -20,7 +20,7 @@ A lightweight, standalone Python trainer/mod for **Catherine Classic (Steam / PC
 ## Usage
 
 1. Download and extract the files (or clone this repo).
-2. Double-click **`Iniciar_Mod_Catherine.bat`** (or run `python catherine_trainer.py`).
+2. Double-click **`catherine_trainer.py`** (or run `python catherine_trainer.py` in PowerShell/CMD).
 3. Launch **Catherine Classic** from Steam — the trainer attaches automatically.
 4. Use the hotkeys in-game:
 
@@ -33,6 +33,15 @@ A lightweight, standalone Python trainer/mod for **Catherine Classic (Steam / PC
 | `Ctrl+C` | Exit trainer |
 
 > **Tip:** Because *Catherine Classic* streams tower chunks as you climb, press `F5` 2–3 times on tall stages until the Goal area loads and Vincent lands on the Goal tile.
+
+## Changelog
+
+- **v1.0.1**: Switched global hotkeys from `GetAsyncKeyState` to Windows' official `RegisterHotKey` API and removed the `.bat` wrapper from the release zip to avoid antivirus / VirusTotal false positives.
+- **v1.0.0**: Initial release.
+
+## Antivirus / VirusTotal Note
+
+Game trainers use standard Windows memory APIs (`ReadProcessMemory` / `WriteProcessMemory`) to read and modify game values in RAM. Some heuristic scanners may occasionally flag trainers as false positives — the entire script is plain-text open-source Python in this repository so you can inspect every single line yourself.
 
 ## Disclaimer
 
