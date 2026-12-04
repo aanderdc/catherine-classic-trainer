@@ -1,13 +1,15 @@
 import ctypes
 from ctypes import wintypes
+import math
 import struct
+import sys
 import threading
 import time
 import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.3.2)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.4.1)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -17,11 +19,19 @@ OFF_KARMA_METER = 0x95A8A0  # Karma Meter UI*
 
 # Offsets internos en SaveData
 SAVE_BITFLAG_HI  = 0x08      # Bitflags 0x600..0x6FF
+SAVE_BEST_REC    = 0x3280    # Tabla de mejores records por nivel (stride 0x74)
 SAVE_BITFLAG_LO  = 0x41E8    # Bitflags 0x000..0x5FF (y >=0x700)
 SAVE_KARMA_OFF   = 0x42C8    # int32 (0..255, 128=Neutral, <=95 Caos, >=164 Orden)
-SAVE_SCORE_OFF   = 0x44D8    # int32 puntuacion actual del nivel
-PUZZLE_SCORE_OFF = 0x16C     # int32 puntuacion en Puzzle (NO 0x1F8, que es el contador de tiempo!)
-PLAYER_SCORE_OFF = 0xE4      # int32 puntuacion en Player[0]
+SAVE_DIFF_OFF    = 0x44C8    # int32 dificultad (0=Easy, 1=Normal, 2=Hard)
+SAVE_DAY_OFF     = 0x44CC    # int32 dia actual (1..9)
+SAVE_PILLOWS_OFF = 0x44D8    # int32 almohadas/reintentos (0..99 - NO es la puntuacion!)
+SAVE_PILLOWS2    = 0x7674    # copia de almohadas en stats de nivel
+SAVE_STAGE_REC   = 0x44E4    # Tabla de records de la partida actual (stride 0x74)
+STAGE_REC_STRIDE = 0x74      # +0x00 prize_best, +0x02 prize_cur (3=Oro), +0x04 score, +0x08 sub_score
+PUZZLE_STAGE_OFF = 0x18      # int32 stage_id actual (1..10)
+
+SAFE_BLOCK_TYPES = (1, 2, 3, 4, 5)  # normal, pesado, agrietado, fijo, hielo
+ERROR_ALREADY_EXISTS = 183
 
 PUZZLE_MAPMGR_OFF = 0x30     # pzlMapManager*
 MAPMGR_CELLS_OFF  = 0x3C1C0  # NiTPointerList<cell*> head
@@ -46,7 +56,7 @@ PATRON_FLAGS = [
 ]
 
 BLOCK_SIZE  = 150.0
-GOLD_SCORE  = 150000
+GOLD_SCORE  = 99999
 KARMA_STEP  = 15
 F5_COOLDOWN = 1.2
 MAX_HOP_Y   = 10  # maximo de pisos por salto F5 para no romper el streaming/HUD
@@ -191,6 +201,12 @@ kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
 kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 kernel32.SetPriorityClass.restype  = wintypes.BOOL
 
+kernel32.FlushInstructionCache.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, ctypes.c_size_t]
+kernel32.FlushInstructionCache.restype  = wintypes.BOOL
+
+kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype  = wintypes.HANDLE
+
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype  = wintypes.BOOL
 
@@ -223,10 +239,12 @@ kernel32.GetCurrentThreadId.restype  = wintypes.DWORD
 
 
 def beep(freq=900, ms=70):
-    try:
-        winsound.Beep(freq, ms)
-    except Exception:
-        pass
+    def _play():
+        try:
+            winsound.Beep(freq, ms)
+        except Exception:
+            pass
+    threading.Thread(target=_play, daemon=True).start()
 
 
 class CatherineMemory:
@@ -346,6 +364,9 @@ class CatherineMemory:
         try:
             ok1 = self.write_bytes(cave_addr, cave_patch)
             ok2 = self.write_bytes(fn_addr, head_patch)
+            if ok1 and ok2:
+                kernel32.FlushInstructionCache(self.handle, ctypes.c_void_p(cave_addr), 32)
+                kernel32.FlushInstructionCache(self.handle, ctypes.c_void_p(fn_addr), 16)
             return ok1 and ok2
         finally:
             dummy = wintypes.DWORD(0)
@@ -395,8 +416,12 @@ class CatherineMemory:
             kernel32.CloseHandle(snap)
         return None
 
+    @staticmethod
+    def _is_valid_ptr(addr):
+        return isinstance(addr, int) and 0x00010000 <= addr < 0x7FFF0000
+
     def read_bytes(self, addr, size):
-        if not self.handle or not addr or addr < 0x10000:
+        if not self.handle or not self._is_valid_ptr(addr) or size <= 0:
             return None
         buf = ctypes.create_string_buffer(size)
         read = ctypes.c_size_t(0)
@@ -408,7 +433,7 @@ class CatherineMemory:
         return buf.raw
 
     def write_bytes(self, addr, data):
-        if not self.handle or not addr or addr < 0x10000:
+        if not self.handle or not self._is_valid_ptr(addr) or not data:
             return False
         buf = ctypes.create_string_buffer(data, len(data))
         written = ctypes.c_size_t(0)
@@ -468,9 +493,29 @@ class CatherineMemory:
             val &= ~(1 << bit)
         return self.write_u32(addr, val)
 
-    def get_patrons_status(self):
+    def is_save_loaded(self):
         save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
+        if not self._is_valid_ptr(save):
+            return False
+        day = self.read_i32(save + SAVE_DAY_OFF)
+        diff = self.read_i32(save + SAVE_DIFF_OFF)
+        return (day is not None and 1 <= day <= 10) and (diff is not None and 0 <= diff <= 2)
+
+    def heal_corrupted_pillows(self):
+        """Auto-repara almohadas corruptas (>99 o <0) de versiones anteriores."""
+        if not self.is_save_loaded():
+            return False
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
+        healed = False
+        for off in (SAVE_PILLOWS_OFF, SAVE_PILLOWS2):
+            v = self.read_i32(save + off)
+            if v is not None and (v < 0 or v > 99):
+                self.write_i32(save + off, 9)
+                healed = True
+        return healed
+
+    def get_patrons_status(self):
+        if not self.is_save_loaded():
             return None
         alive_count = 0
         for _, death_flag, _ in PATRON_FLAGS:
@@ -482,8 +527,7 @@ class CatherineMemory:
     def save_all_patrons(self):
         """Solo limpia los 5 flags de muerte (0x0310..0x0350 -> 0 = VIVOS).
         No toca flags de dialogos futuros para no corromper partidas en noches tempranas."""
-        save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
+        if not self.is_save_loaded():
             return False, "load_first"
         ok = True
         for _, death_flag, _ in PATRON_FLAGS:
@@ -495,43 +539,72 @@ class CatherineMemory:
     # --- Karma, Puntuacion y Teletransporte ---
 
     def get_karma(self):
-        save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
+        if not self.is_save_loaded():
             return None
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
         val = self.read_i32(save + SAVE_KARMA_OFF)
         if val is None or val < 0 or val > 255:
             return None
         return val
 
     def set_karma(self, new_val):
-        save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
+        if not self.is_save_loaded():
             return False
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
         new_val = max(0, min(255, int(new_val)))
-        # Escribimos solo en SaveData (seguro en cualquier pantalla/puzle sin tocar sprites UI)
         return self.write_i32(save + SAVE_KARMA_OFF, new_val)
+
+    def get_current_stage_idx(self):
+        """Devuelve el indice de nivel 0..9 (Stage 1..10) o None."""
+        puzzle = self.read_u32(self.base + OFF_PUZZLE)
+        if puzzle:
+            sid = self.read_i32(puzzle + PUZZLE_STAGE_OFF)
+            if sid is not None and 1 <= sid <= 10:
+                return sid - 1
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
+        if save:
+            day = self.read_i32(save + SAVE_DAY_OFF)
+            if day is not None and 1 <= day <= 10:
+                return day - 1
+        return None
 
     def get_score(self):
         save = self.read_u32(self.base + OFF_SAVE_DATA)
         if not save:
             return None
-        return self.read_i32(save + SAVE_SCORE_OFF)
+        diff = self.read_i32(save + SAVE_DIFF_OFF)
+        idx = self.get_current_stage_idx()
+        if diff is None or idx is None or not (0 <= diff <= 2):
+            return None
+        rec = save + SAVE_STAGE_REC + (diff * 10 + idx) * STAGE_REC_STRIDE
+        return self.read_i32(rec + 4)
 
     def set_gold_score(self, score=GOLD_SCORE):
-        _, cells = self.get_loaded_cells()
-        if not cells:
-            return False
-        wrote_any = False
+        """Asigna Oro (prize=3) y puntuacion alta directamente en el registro del nivel actual
+        (SaveData + 0x44E4 y 0x3280) SIN corromper el contador de almohadas (0x44D8)."""
         save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if save:
-            wrote_any |= self.write_i32(save + SAVE_SCORE_OFF, score)
-        player = self.read_u32(self.base + OFF_PLAYER0)
-        if player:
-            wrote_any |= self.write_i32(player + PLAYER_SCORE_OFF, score)
-        puzzle = self.read_u32(self.base + OFF_PUZZLE)
-        if puzzle:
-            wrote_any |= self.write_i32(puzzle + PUZZLE_SCORE_OFF, score)
-        return wrote_any
+        if not save:
+            return False
+        diff = self.read_i32(save + SAVE_DIFF_OFF)
+        idx = self.get_current_stage_idx()
+        if diff is None or idx is None or not (0 <= diff <= 2):
+            return False
+        # Auto-reparar almohadas si alguna version anterior las dejo corruptas (>99)
+        pillows = self.read_i32(save + SAVE_PILLOWS_OFF)
+        if pillows is not None and (pillows < 0 or pillows > 99):
+            self.write_i32(save + SAVE_PILLOWS_OFF, 9)
+
+        slot_off = (diff * 10 + idx) * STAGE_REC_STRIDE
+        rec = save + SAVE_STAGE_REC + slot_off
+        best = save + SAVE_BEST_REC + slot_off
+        ok = True
+        ok &= self.write_bytes(rec + 0, b"\x03")          # prize_best = 3 (Oro)
+        ok &= self.write_bytes(rec + 2, b"\x03")          # prize_cur  = 3 (Oro)
+        ok &= self.write_i32(rec + 4, int(score))         # score_total
+        ok &= self.write_i32(rec + 8, int(score))         # score_substage
+        ok &= self.write_bytes(best + 0, b"\x03")         # best prize = 3 (Oro)
+        ok &= self.write_i32(best + 4, int(score))        # best score
+        return ok
 
     def get_loaded_cells(self):
         puzzle = self.read_u32(self.base + OFF_PUZZLE)
@@ -576,16 +649,23 @@ class CatherineMemory:
 
     def get_player_world_pos(self):
         _, niobj = self.get_player_ptrs()
-        if not niobj:
+        if not self._is_valid_ptr(niobj):
             return None
         b = self.read_bytes(niobj + NIOBJ_WORLD_OFF, 12)
         if not b:
             return None
-        return struct.unpack("<fff", b)
+        x, y, z = struct.unpack("<fff", b)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return None
+        if not (-5000.0 <= x <= 20000.0 and -5000.0 <= y <= 80000.0 and -5000.0 <= z <= 20000.0):
+            return None
+        return (x, y, z)
 
     def teleport_to_block(self, gx, gy, gz):
+        if not (0 <= gx <= 40 and 0 <= gy <= 300 and 0 <= gz <= 40):
+            return False
         player, niobj = self.get_player_ptrs()
-        if not player or not niobj:
+        if not self._is_valid_ptr(player) or not self._is_valid_ptr(niobj):
             return False
         wx = float(gx) * BLOCK_SIZE
         wy = (float(gy) + 0.5) * BLOCK_SIZE
@@ -599,8 +679,14 @@ class CatherineMemory:
         return ok1 and ok2
 
     def teleport_up_or_goal(self):
+        if not self.is_alive():
+            return False, ("tp_no_lvl", {})
         goal, cells = self.get_loaded_cells()
-        if len(cells) < 5:
+        valid_cells = [
+            (x, y, z, t) for (x, y, z, t) in cells
+            if 0 <= x <= 40 and 0 <= y <= 300 and 0 <= z <= 40
+        ]
+        if len(valid_cells) < 5:
             return False, ("tp_no_lvl", {})
         ppos = self.get_player_world_pos()
         if not ppos:
@@ -618,18 +704,19 @@ class CatherineMemory:
                 return True, ("tp_goal_ok", {"gx": gx, "gy": gy, "gz": gz})
             return False, ("tp_goal_err", {})
 
-        max_loaded_y = max(c[1] for c in cells)
+        max_loaded_y = max(c[1] for c in valid_cells)
         safe_ceiling = min(max_loaded_y - 1, pgy + MAX_HOP_Y)
-        occupied = {(x, y, z) for (x, y, z, _) in cells}
+        occupied = {(x, y, z) for (x, y, z, _) in valid_cells}
+        # Preferir solo bloques solidos seguros (normal/pesado/agrietado/fijo/hielo)
         candidates = [
             (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
-            for (x, y, z, t) in cells
-            if pgy < y <= safe_ceiling and (x, y + 1, z) not in occupied
+            for (x, y, z, t) in valid_cells
+            if t in SAFE_BLOCK_TYPES and pgy < y <= safe_ceiling and (x, y + 1, z) not in occupied
         ]
         if not candidates:
             candidates = [
                 (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
-                for (x, y, z, t) in cells
+                for (x, y, z, t) in valid_cells
                 if y > pgy and (x, y + 1, z) not in occupied
             ]
         if not candidates:
@@ -648,7 +735,7 @@ class CatherineMemory:
 # ============================================================================
 LANG = {
     "es": {
-        "title": "★ CATHERINE MOD v1.3",
+        "title": "★ CATHERINE MOD v1.4",
         "waiting_mini": "Esperando...",
         "waiting_status": "Estado: Esperando a Catherine.exe...",
         "connected": "Conectado",
@@ -668,7 +755,7 @@ LANG = {
         "info_fmt": "Nivel: {lvl}  |  Pts: {pts}\nSecundarios a salvo: {pat}",
         "dial": "dial.",
         "btn_f5": "[F5] Teletransporte a la META (+ Oro)",
-        "btn_f6": "[F6] Puntuacion Oro (150,000)",
+        "btn_f6": "[F6] Premio ORO en nivel actual (99,999)",
         "btn_f8": "[F8] -15 Caos",
         "btn_f7": "[F7] +15 Orden",
         "btn_f9": "[F9] Mantener vivos a los secundarios (5/5)",
@@ -696,7 +783,7 @@ LANG = {
         "toggle_btn": "EN",
     },
     "en": {
-        "title": "★ CATHERINE MOD v1.3",
+        "title": "★ CATHERINE MOD v1.4",
         "waiting_mini": "Waiting...",
         "waiting_status": "Status: Waiting for Catherine.exe...",
         "connected": "Connected",
@@ -716,7 +803,7 @@ LANG = {
         "info_fmt": "Stage: {lvl}  |  Score: {pts}\nPatrons saved: {pat}",
         "dial": "talks",
         "btn_f5": "[F5] Teleport to GOAL (+ Gold)",
-        "btn_f6": "[F6] Gold Score (150,000)",
+        "btn_f6": "[F6] GOLD Prize Current Stage (99,999)",
         "btn_f8": "[F8] -15 Chaos",
         "btn_f7": "[F7] +15 Order",
         "btn_f9": "[F9] Keep All Patrons Alive (5/5)",
@@ -772,7 +859,7 @@ class CatherineOverlay:
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.3.0")
+        self.root.title("Catherine Classic Trainer v1.4.0")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
@@ -1179,6 +1266,7 @@ class CatherineOverlay:
             text=self.t("connected_status", pid=self.mem.pid, guard=g_txt, aff=a_txt),
             fg=self.GREEN,
         )
+        self.mem.heal_corrupted_pillows()
         karma = self.mem.get_karma()
         if karma is not None:
             if karma <= 95:
@@ -1233,4 +1321,13 @@ class CatherineOverlay:
 
 
 if __name__ == "__main__":
-    CatherineOverlay().run()
+    # Evitar abrir dos instancias duplicadas del overlay a la vez
+    _mutex = kernel32.CreateMutexW(None, False, "Local\\CatherineClassicTrainerOverlayMutex")
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        beep(500, 120)
+        sys.exit(0)
+    try:
+        CatherineOverlay().run()
+    finally:
+        if _mutex:
+            kernel32.CloseHandle(_mutex)
