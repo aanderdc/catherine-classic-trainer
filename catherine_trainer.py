@@ -9,12 +9,13 @@ import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.4.1)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.5.2)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
 OFF_PUZZLE      = 0x952CE4  # Puzzle*
 OFF_PLAYER0     = 0x95FD64  # pzlPlayer* [0] (Vincent)
+OFF_PLAYER1     = 0x95FD68  # pzlPlayer* [1] (2P / Co-op)
 OFF_KARMA_METER = 0x95A8A0  # Karma Meter UI*
 
 # Offsets internos en SaveData
@@ -35,10 +36,11 @@ ERROR_ALREADY_EXISTS = 183
 
 PUZZLE_MAPMGR_OFF = 0x30     # pzlMapManager*
 MAPMGR_CELLS_OFF  = 0x3C1C0  # NiTPointerList<cell*> head
+MAPMGR_NPCS_OFF   = 0x3C2AC  # NiTPointerList<pzlCharacter*> head (Catherine / acompanante / ovejas)
 
 PLAYER_MODEL_OFF  = 0x28     # NiNode wrapper
-PLAYER_GRID1_OFF  = 0x6C     # int32 x, y, z (casilla de Vincent)
-PLAYER_GRID2_OFF  = 0x88     # int32 x, y, z (casilla de Vincent)
+PLAYER_GRID1_OFF  = 0x6C     # int32 x, y, z (casilla de personaje)
+PLAYER_GRID2_OFF  = 0x88     # int32 x, y, z (casilla de personaje)
 MODEL_NIOBJ_OFF   = 0x0C     # NiAVObject*
 NIOBJ_LOCAL_OFF   = 0x54     # m_kLocal.m_Translate (float x, y, z)
 NIOBJ_WORLD_OFF   = 0x88     # m_kWorld.m_Translate (float x, y, z)
@@ -102,6 +104,7 @@ VK_F7     = 0x76
 VK_F8     = 0x77
 VK_F9     = 0x78
 VK_F10    = 0x79
+VK_F11    = 0x7A
 
 HK_F5     = 1
 HK_F6     = 2
@@ -110,6 +113,7 @@ HK_F8     = 4
 HK_F9     = 5
 HK_INSERT = 6
 HK_F10    = 7
+HK_F11    = 8
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -729,13 +733,113 @@ class CatherineMemory:
             return True, ("tp_up_ok", {"gy": gy})
         return False, ("tp_up_err", {})
 
+    def _get_partner_target(self):
+        """Devuelve ('p1', ptr, niobj) o ('npc', ptr, niobj) para Catherine/acompanante (NUNCA el jefe)."""
+        p1 = self.read_u32(self.base + OFF_PLAYER1)
+        if self._is_valid_ptr(p1):
+            mdl = self.read_u32(p1 + PLAYER_MODEL_OFF)
+            if self._is_valid_ptr(mdl):
+                ni = self.read_u32(mdl + MODEL_NIOBJ_OFF)
+                if self._is_valid_ptr(ni) and self._read_valid_niobj_pos(ni) is not None:
+                    return ("p1", p1, ni)
+        puzzle = self.read_u32(self.base + OFF_PUZZLE)
+        if not self._is_valid_ptr(puzzle):
+            return None
+        map_mgr = self.read_u32(puzzle + PUZZLE_MAPMGR_OFF)
+        if not self._is_valid_ptr(map_mgr):
+            return None
+        node = self.read_u32(map_mgr + MAPMGR_NPCS_OFF)
+        steps = 0
+        while self._is_valid_ptr(node) and steps < 32:
+            steps += 1
+            npc = self.read_u32(node + 8)
+            if self._is_valid_ptr(npc):
+                mdl = self.read_u32(npc + PLAYER_MODEL_OFF)
+                if self._is_valid_ptr(mdl):
+                    ni = self.read_u32(mdl + MODEL_NIOBJ_OFF)
+                    if self._is_valid_ptr(ni) and self._read_valid_niobj_pos(ni) is not None:
+                        return ("npc", npc, ni)
+            node = self.read_u32(node)
+        return None
+
+    def _read_valid_niobj_pos(self, niobj):
+        b = self.read_bytes(niobj + NIOBJ_WORLD_OFF, 12)
+        if not b:
+            return None
+        x, y, z = struct.unpack("<fff", b)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return None
+        if not (-5000.0 <= x <= 20000.0 and -5000.0 <= y <= 80000.0 and -5000.0 <= z <= 20000.0):
+            return None
+        return (x, y, z)
+
+    def teleport_partner(self):
+        """Teletransporta de forma segura a Catherine / Partner (Player1 o pzlEnemy AI)
+        a la meta o a un bloque solido libre junto a Vincent (evitando solapamiento)."""
+        if not self.is_alive():
+            return False, ("tp_no_lvl", {})
+        target = self._get_partner_target()
+        if not target:
+            return False, ("tp_cat_none", {})
+        kind, ptr, niobj = target
+        goal, cells = self.get_loaded_cells()
+        valid_cells = [
+            (x, y, z, t) for (x, y, z, t) in cells
+            if 0 <= x <= 40 and 0 <= y <= 300 and 0 <= z <= 40
+        ]
+        if len(valid_cells) < 5:
+            return False, ("tp_no_lvl", {})
+
+        if goal:
+            gx, gy, gz = goal
+            dest_key = "tp_cat_goal"
+        else:
+            ppos = self.get_player_world_pos()
+            if not ppos:
+                return False, ("tp_not_ready", {})
+            pgx = int((ppos[0] + 75.0) / BLOCK_SIZE)
+            pgy = int((ppos[1] + 150.0) / BLOCK_SIZE) - 1
+            pgz = int((ppos[2] + 75.0) / BLOCK_SIZE)
+            occupied = {(x, y, z) for (x, y, z, _) in valid_cells}
+            # Preferir un bloque solido seguro adyacente a Vincent para no solaparse
+            adj = [
+                (abs(y - pgy), abs(x - pgx) + abs(z - pgz), 0 if t == 1 else 1, x, y, z)
+                for (x, y, z, t) in valid_cells
+                if t in SAFE_BLOCK_TYPES
+                and abs(y - pgy) <= 1
+                and 1 <= (abs(x - pgx) + abs(z - pgz)) <= 3
+                and (x, y + 1, z) not in occupied
+            ]
+            if adj:
+                adj.sort()
+                _, _, _, gx, gy, gz = adj[0]
+            else:
+                gx, gy, gz = pgx, pgy, pgz
+            dest_key = "tp_cat_vincent"
+
+        if not (0 <= gx <= 40 and 0 <= gy <= 300 and 0 <= gz <= 40):
+            return False, ("tp_cat_err", {})
+
+        wx = float(gx) * BLOCK_SIZE
+        wy = (float(gy) + 0.5) * BLOCK_SIZE
+        wz = float(gz) * BLOCK_SIZE
+        pos_pack = struct.pack("<fff", wx, wy, wz)
+        ok1 = self.write_bytes(niobj + NIOBJ_LOCAL_OFF, pos_pack)
+        ok2 = self.write_bytes(niobj + NIOBJ_WORLD_OFF, pos_pack)
+        grid_pack = struct.pack("<iii", gx, gy + 1, gz)
+        self.write_bytes(ptr + PLAYER_GRID1_OFF, grid_pack)
+        self.write_bytes(ptr + PLAYER_GRID2_OFF, grid_pack)
+        if ok1 and ok2:
+            return True, (dest_key, {"gx": gx, "gy": gy, "gz": gz})
+        return False, ("tp_cat_err", {})
+
 
 # ============================================================================
 # Traducciones ES / EN
 # ============================================================================
 LANG = {
     "es": {
-        "title": "★ CATHERINE MOD v1.4",
+        "title": "★ CATHERINE MOD v1.5",
         "waiting_mini": "Esperando...",
         "waiting_status": "Estado: Esperando a Catherine.exe...",
         "connected": "Conectado",
@@ -755,6 +859,7 @@ LANG = {
         "info_fmt": "Nivel: {lvl}  |  Pts: {pts}\nSecundarios a salvo: {pat}",
         "dial": "dial.",
         "btn_f5": "[F5] Teletransporte a la META (+ Oro)",
+        "btn_f11": "[F11] TP Catherine / Pareja (Nivel final)",
         "btn_f6": "[F6] Premio ORO en nivel actual (99,999)",
         "btn_f8": "[F8] -15 Caos",
         "btn_f7": "[F7] +15 Orden",
@@ -780,10 +885,15 @@ LANG = {
         "tp_wait_chunk": "Espera un momento a que cargue el siguiente tramo.",
         "tp_up_ok": "Subido al piso {gy}. Espera 1s y pulsa F5!",
         "tp_up_err": "Error al subir a Vincent.",
+        "tp_cat_none": "Catherine/pareja no detectada en este nivel.",
+        "tp_cat_goal": "Catherine teletransportada a la META ({gx}, {gy}, {gz})!",
+        "tp_cat_vincent": "Catherine teletransportada a tu posicion (piso {gy})!",
+        "tp_cat_err": "Error al teletransportar a Catherine.",
+        "f11_cd": "Espera 1s entre pulsaciones de F11.",
         "toggle_btn": "EN",
     },
     "en": {
-        "title": "★ CATHERINE MOD v1.4",
+        "title": "★ CATHERINE MOD v1.5",
         "waiting_mini": "Waiting...",
         "waiting_status": "Status: Waiting for Catherine.exe...",
         "connected": "Connected",
@@ -803,6 +913,7 @@ LANG = {
         "info_fmt": "Stage: {lvl}  |  Score: {pts}\nPatrons saved: {pat}",
         "dial": "talks",
         "btn_f5": "[F5] Teleport to GOAL (+ Gold)",
+        "btn_f11": "[F11] TP Catherine / Partner (Final stage)",
         "btn_f6": "[F6] GOLD Prize Current Stage (99,999)",
         "btn_f8": "[F8] -15 Chaos",
         "btn_f7": "[F7] +15 Order",
@@ -828,6 +939,11 @@ LANG = {
         "tp_wait_chunk": "Wait a moment for the next tower chunk to load.",
         "tp_up_ok": "Climbed to floor {gy}. Wait 1s and press F5!",
         "tp_up_err": "Failed to teleport Vincent.",
+        "tp_cat_none": "Catherine/partner not detected in this stage.",
+        "tp_cat_goal": "Catherine teleported to GOAL ({gx}, {gy}, {gz})!",
+        "tp_cat_vincent": "Catherine teleported to your position (floor {gy})!",
+        "tp_cat_err": "Failed to teleport Catherine.",
+        "f11_cd": "Wait 1s between F11 presses.",
         "toggle_btn": "ES",
     },
 }
@@ -854,12 +970,13 @@ class CatherineOverlay:
         self.lang = "es"
         self.expanded = True
         self.last_f5_time = 0.0
+        self.last_f11_time = 0.0
         self.last_msg = self.t("init_msg")
         self.drag_x = 0
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.4.0")
+        self.root.title("Catherine Classic Trainer v1.5.2")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
@@ -982,6 +1099,7 @@ class CatherineOverlay:
 
         # Botones interactivos
         self.btn_f5 = self._add_btn(self.t("btn_f5"), self.GOLD, self.do_f5)
+        self.btn_f11 = self._add_btn(self.t("btn_f11"), "#ff7ad9", self.do_f11)
         self.btn_f6 = self._add_btn(self.t("btn_f6"), self.GOLD, self.do_f6)
 
         row_k = tk.Frame(self.body, bg=self.BG)
@@ -1076,6 +1194,7 @@ class CatherineOverlay:
         self.btn_lang.configure(text=self.t("toggle_btn"))
         self.lbl_title.configure(text=self.t("title"))
         self.btn_f5.configure(text=self.t("btn_f5"))
+        self.btn_f11.configure(text=self.t("btn_f11"))
         self.btn_f6.configure(text=self.t("btn_f6"))
         self.btn_f7.configure(text=self.t("btn_f7"))
         self.btn_f8.configure(text=self.t("btn_f8"))
@@ -1126,6 +1245,7 @@ class CatherineOverlay:
             (HK_F9, VK_F9),
             (HK_INSERT, VK_INSERT),
             (HK_F10, VK_F10),
+            (HK_F11, VK_F11),
         ]
         reg = []
         for hk_id, vk in hotkeys:
@@ -1162,6 +1282,8 @@ class CatherineOverlay:
             self.do_f8()
         elif hk == HK_F9:
             self.do_f9()
+        elif hk == HK_F11:
+            self.do_f11()
         self.last_refresh = 0.0
 
     def _set_msg(self, msg):
@@ -1185,6 +1307,22 @@ class CatherineOverlay:
             msg = key_or_msg
         self._set_msg(msg)
         beep(1200 if ok else 400, 75)
+
+    def do_f11(self):
+        if not self.mem.handle:
+            return
+        now = time.time()
+        if now - self.last_f11_time < F5_COOLDOWN:
+            self._set_msg(self.t("f11_cd"))
+            return
+        self.last_f11_time = now
+        ok, key_or_msg = self.mem.teleport_partner()
+        if isinstance(key_or_msg, tuple):
+            msg = self.t(key_or_msg[0], **key_or_msg[1])
+        else:
+            msg = key_or_msg
+        self._set_msg(msg)
+        beep(1300 if ok else 400, 75)
 
     def do_f6(self):
         if not self.mem.handle:
