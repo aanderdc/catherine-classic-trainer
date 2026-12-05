@@ -42,6 +42,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 
 ## Changelog
 
+- **v1.5.4**: Strictly excluded hazard blocks (spikes, bombs, purple/monster, dark/black-hole blocks) from `F5` and `F11` teleport targets, expanded valid coordinate bounds for Babel / Axis Mundi tall towers, and restored full 20/20 patron dialogue flags + 0 death flags on `F9`.
 - **v1.5.2**: Added `F11` (*⚠️ Late-game spoiler*) to teleport your climbing companion/partner (`MapManager + 0x3C2AC` NPC list or `Player[1]` in Co-op) to an adjacent safe block next to Vincent or directly onto the Goal tile, without ever touching bosses/monsters.
 - **v1.4.1 (Critical Stability Fix)**: Fixed the root cause of `0x2CE831` crashes & save corruption (`SaveData + 0x44D8` was the Pillows/Retries counter, not Score!). `F6` now writes Gold Prize (`prize = 3`) + `99,999` score directly to the official Stage Record tables (`0x44E4` & `0x3280`) and auto-heals corrupted pillows from older versions. Added strict pointer/bounds/NaN validation, Title Screen write guard (`is_save_loaded`), safe solid-block targeting for `F5`, `FlushInstructionCache`, single-instance mutex, and async audio beeps.
 - **v1.3.2**: Added `EN / ES` language toggle, one-click `Anti-Crash` toggle (`DrawSprite` guard + 2-Core CPU affinity + Above Normal priority), and made `F9` safer (clears only the 5 death flags without modifying future-night dialogue flags).

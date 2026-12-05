@@ -9,7 +9,7 @@ import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.5.2)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.5.4)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -31,7 +31,8 @@ SAVE_STAGE_REC   = 0x44E4    # Tabla de records de la partida actual (stride 0x7
 STAGE_REC_STRIDE = 0x74      # +0x00 prize_best, +0x02 prize_cur (3=Oro), +0x04 score, +0x08 sub_score
 PUZZLE_STAGE_OFF = 0x18      # int32 stage_id actual (1..10)
 
-SAFE_BLOCK_TYPES = (1, 2, 3, 4, 5)  # normal, pesado, agrietado, fijo, hielo
+SAFE_BLOCK_TYPES = (1, 2, 4)        # SOLO normal (1), pesado (2), piedra fija (4) - NUNCA pinchos(5), bomba(7), morado/oscuro(10,11)
+FALLBACK_SAFE_TYPES = (1, 2, 3, 4)  # ultimo recurso: incluye agrietado (3), jamas pinchos/morados/bombas
 ERROR_ALREADY_EXISTS = 183
 
 PUZZLE_MAPMGR_OFF = 0x30     # pzlMapManager*
@@ -529,13 +530,15 @@ class CatherineMemory:
         return alive_count, len(PATRON_FLAGS)
 
     def save_all_patrons(self):
-        """Solo limpia los 5 flags de muerte (0x0310..0x0350 -> 0 = VIVOS).
-        No toca flags de dialogos futuros para no corromper partidas en noches tempranas."""
+        """Limpia los 5 flags de muerte (0x0310..0x0350 -> 0 = VIVOS) y marca los 20
+        dialogos clave (0x0311..0x0354 -> 1) para desbloquear sus charlas finales y trofeos."""
         if not self.is_save_loaded():
             return False, "load_first"
         ok = True
-        for _, death_flag, _ in PATRON_FLAGS:
+        for _, death_flag, talk_flags in PATRON_FLAGS:
             ok &= self.bit_set(death_flag, False)
+            for f in talk_flags:
+                ok &= self.bit_set(f, True)
         if ok:
             return True, "f9_ok"
         return False, "f9_err"
@@ -661,12 +664,12 @@ class CatherineMemory:
         x, y, z = struct.unpack("<fff", b)
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
             return None
-        if not (-5000.0 <= x <= 20000.0 and -5000.0 <= y <= 80000.0 and -5000.0 <= z <= 20000.0):
+        if not (-10000.0 <= x <= 40000.0 and -10000.0 <= y <= 100000.0 and -10000.0 <= z <= 40000.0):
             return None
         return (x, y, z)
 
     def teleport_to_block(self, gx, gy, gz):
-        if not (0 <= gx <= 40 and 0 <= gy <= 300 and 0 <= gz <= 40):
+        if not (0 <= gx <= 120 and 0 <= gy <= 400 and 0 <= gz <= 120):
             return False
         player, niobj = self.get_player_ptrs()
         if not self._is_valid_ptr(player) or not self._is_valid_ptr(niobj):
@@ -688,7 +691,7 @@ class CatherineMemory:
         goal, cells = self.get_loaded_cells()
         valid_cells = [
             (x, y, z, t) for (x, y, z, t) in cells
-            if 0 <= x <= 40 and 0 <= y <= 300 and 0 <= z <= 40
+            if 0 <= x <= 120 and 0 <= y <= 400 and 0 <= z <= 120
         ]
         if len(valid_cells) < 5:
             return False, ("tp_no_lvl", {})
@@ -711,7 +714,7 @@ class CatherineMemory:
         max_loaded_y = max(c[1] for c in valid_cells)
         safe_ceiling = min(max_loaded_y - 1, pgy + MAX_HOP_Y)
         occupied = {(x, y, z) for (x, y, z, _) in valid_cells}
-        # Preferir solo bloques solidos seguros (normal/pesado/agrietado/fijo/hielo)
+        # SOLO bloques 100% seguros (nunca pinchos, bombas ni bloques morados/oscuros)
         candidates = [
             (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
             for (x, y, z, t) in valid_cells
@@ -721,7 +724,7 @@ class CatherineMemory:
             candidates = [
                 (y, 0 if t == 1 else 1, abs(x - pgx) + abs(z - pgz), x, z)
                 for (x, y, z, t) in valid_cells
-                if y > pgy and (x, y + 1, z) not in occupied
+                if t in FALLBACK_SAFE_TYPES and y > pgy and (x, y + 1, z) not in occupied
             ]
         if not candidates:
             return False, ("tp_wait_chunk", {})
@@ -769,7 +772,7 @@ class CatherineMemory:
         x, y, z = struct.unpack("<fff", b)
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
             return None
-        if not (-5000.0 <= x <= 20000.0 and -5000.0 <= y <= 80000.0 and -5000.0 <= z <= 20000.0):
+        if not (-10000.0 <= x <= 40000.0 and -10000.0 <= y <= 100000.0 and -10000.0 <= z <= 40000.0):
             return None
         return (x, y, z)
 
@@ -785,7 +788,7 @@ class CatherineMemory:
         goal, cells = self.get_loaded_cells()
         valid_cells = [
             (x, y, z, t) for (x, y, z, t) in cells
-            if 0 <= x <= 40 and 0 <= y <= 300 and 0 <= z <= 40
+            if 0 <= x <= 120 and 0 <= y <= 400 and 0 <= z <= 120
         ]
         if len(valid_cells) < 5:
             return False, ("tp_no_lvl", {})
@@ -817,7 +820,7 @@ class CatherineMemory:
                 gx, gy, gz = pgx, pgy, pgz
             dest_key = "tp_cat_vincent"
 
-        if not (0 <= gx <= 40 and 0 <= gy <= 300 and 0 <= gz <= 40):
+        if not (0 <= gx <= 120 and 0 <= gy <= 400 and 0 <= gz <= 120):
             return False, ("tp_cat_err", {})
 
         wx = float(gx) * BLOCK_SIZE
@@ -976,7 +979,7 @@ class CatherineOverlay:
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.5.2")
+        self.root.title("Catherine Classic Trainer v1.5.4")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
