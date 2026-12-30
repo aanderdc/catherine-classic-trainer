@@ -14,7 +14,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 - **Live Karma Meter (`F7` / `F8`)**: Displays your exact Karma value (`0–255`, Chaos / Neutral / Order) with a live visual bar and lets you shift it anytime:
   - `F7` → `+15` toward **Order (Blue)**
   - `F8` → `-15` toward **Chaos (Red)**
-- **Keep All Patrons Alive (`F9`)**: Safely clears all 5 death flags (Todd, Archie, Daniel, Morgan, Justin) without touching future-night dialogue flags.
+- **Keep All Patrons Alive (`F9`) *(⚠️ Experimental / May occasionally fail)*:** Clears all 5 death flags and sets the 20 Stray Sheep bar/landing dialogue flags for Todd, Archie, Daniel, Justin, and Morgan. **Note:** NPC dialogue flags can sometimes fail or cause a bar seat to stay grayed out if you already entered the bar for that night or missed a time slot — always press `F9` **before** entering the Stray Sheep bar and keep backup saves.
 - **Built-in Anti-Crash Toggle**: One-click toggle (enabled by default) that applies a `DrawSprite` invalid-pointer guard, limits `Catherine.exe` to 2 CPU cores (`CPU 0–1`), and sets `ABOVE_NORMAL` process priority.
 - **Zero external dependencies**: 100% open-source Python standard library (`ctypes` + `tkinter`).
 
@@ -42,6 +42,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 
 ## Changelog
 
+- **v1.6.1 (Hardened Confirmed Gold Prize + Safety Audit)**: Fixed `F5`/`F6` race condition (writes `500,000` to `PanelWork + 0x2EEC` **before** teleporting onto the Goal tile), strictly validates `PanelWork` mode and score range before writing, never overwrites sub-stage 1 records when in multi-stage nights (9-5 / 9-6), verifies `is_alive()` on every hotkey action, wraps hotkey dispatch in `try/except`, and added an explicit warning that `F9` NPC dialogue flags are experimental and may occasionally fail if used mid-bar.
 - **v1.6.0 (Confirmed Gold Prize Fix for Hard 9-5 & 9-6)**: Fixed `F6` so it now writes `500,000` directly to the actual live in-stage score (`[[[Puzzle + 0xC0] + 0x40] + 0x2EEC]`, plus `SaveData + 0x7828` in mode 3) that `CalcStageScoreAndPrize` reads on stage clear. Previously `F6` only wrote `99,999` to the post-stage record, which got overwritten on stage clear and fell below the Hard 9-5/9-6 Gold thresholds. Now guarantees Gold Prize on every stage/difficulty and natively triggers *The Golden Child* achievement.
 - **v1.5.4**: Strictly excluded hazard blocks (spikes, bombs, purple/monster, dark/black-hole blocks) from `F5` and `F11` teleport targets, expanded valid coordinate bounds for Babel / Axis Mundi tall towers, and restored full 20/20 patron dialogue flags + 0 death flags on `F9`.
 - **v1.5.2**: Added `F11` (*⚠️ Late-game spoiler*) to teleport your climbing companion/partner (`MapManager + 0x3C2AC` NPC list or `Player[1]` in Co-op) to an adjacent safe block next to Vincent or directly onto the Goal tile, without ever touching bosses/monsters.

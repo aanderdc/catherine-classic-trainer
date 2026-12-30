@@ -9,7 +9,7 @@ import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.6.0)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.6.1)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -581,7 +581,10 @@ class CatherineMemory:
         return None
 
     def _get_live_score_addr(self):
-        """Devuelve la direccion del score real en vivo que lee CalcStageScoreAndPrize (0x75F849)."""
+        """Devuelve la direccion del score real en vivo que lee CalcStageScoreAndPrize (0x75F849),
+        validando que PanelWork este inicializado y dentro de un nivel activo."""
+        if not self.is_alive():
+            return None
         puzzle = self.read_u32(self.base + OFF_PUZZLE)
         if not self._is_valid_ptr(puzzle):
             return None
@@ -592,10 +595,16 @@ class CatherineMemory:
         if not self._is_valid_ptr(work):
             return None
         mode = self.read_i32(work + PANEL_MODE_OFF)
+        if mode is None or not (0 <= mode <= 10):
+            return None
         if mode == 3:
             save = self.read_u32(self.base + OFF_SAVE_DATA)
             return (save + SAVE_ALT_SCORE) if self._is_valid_ptr(save) else None
-        return work + PANEL_SCORE_OFF
+        addr = work + PANEL_SCORE_OFF
+        cur = self.read_i32(addr)
+        if cur is None or not (0 <= cur <= 9999999):
+            return None
+        return addr
 
     def get_score(self):
         live_addr = self._get_live_score_addr()
@@ -603,9 +612,9 @@ class CatherineMemory:
             v = self.read_i32(live_addr)
             if v is not None:
                 return v
-        save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
+        if not self.is_save_loaded():
             return None
+        save = self.read_u32(self.base + OFF_SAVE_DATA)
         diff = self.read_i32(save + SAVE_DIFF_OFF)
         idx = self.get_current_stage_idx()
         if diff is None or idx is None or not (0 <= diff <= 2):
@@ -617,33 +626,15 @@ class CatherineMemory:
         """Escribe 500,000 en el score real en vivo ([[[Puzzle+0xC0]+0x40]+0x2EEC]) que lee
         CalcStageScoreAndPrize al tocar la meta -> Oro 100% confirmado incluso en 9-5 y 9-6 Hard,
         actualizando nativamente el logro 'The Golden Child' SIN tocar almohadas (0x44D8)."""
-        ok = False
+        _, cells = self.get_loaded_cells()
+        if len(cells) < 5:
+            return False
         live_addr = self._get_live_score_addr()
-        if live_addr is not None:
-            ok |= self.write_i32(live_addr, int(score))
-
-        save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not self._is_valid_ptr(save):
-            return ok
-        diff = self.read_i32(save + SAVE_DIFF_OFF)
-        idx = self.get_current_stage_idx()
-        if diff is None or idx is None or not (0 <= diff <= 2):
-            return ok
+        if live_addr is None:
+            return False
         # Auto-reparar almohadas si alguna version anterior las dejo corruptas (>99)
-        pillows = self.read_i32(save + SAVE_PILLOWS_OFF)
-        if pillows is not None and (pillows < 0 or pillows > 99):
-            self.write_i32(save + SAVE_PILLOWS_OFF, 9)
-
-        slot_off = (diff * 10 + idx) * STAGE_REC_STRIDE
-        rec = save + SAVE_STAGE_REC + slot_off
-        best = save + SAVE_BEST_REC + slot_off
-        ok &= self.write_bytes(rec + 0, b"\x03") if ok else self.write_bytes(rec + 0, b"\x03")
-        self.write_bytes(rec + 2, b"\x03")
-        self.write_i32(rec + 4, int(score))
-        self.write_i32(rec + 8, int(score))
-        self.write_bytes(best + 0, b"\x03")
-        self.write_i32(best + 4, int(score))
-        return True
+        self.heal_corrupted_pillows()
+        return self.write_i32(live_addr, int(score))
 
     def get_loaded_cells(self):
         puzzle = self.read_u32(self.base + OFF_PUZZLE)
@@ -738,8 +729,9 @@ class CatherineMemory:
             gx, gy, gz = goal
             if (pgx, pgy, pgz) == (gx, gy, gz):
                 return True, ("tp_at_goal", {})
+            # Escribir 500,000 ANTES de pisar la meta para evitar carrera con CheckGoal/CalcStageScoreAndPrize
+            self.set_gold_score(GOLD_SCORE)
             if self.teleport_to_block(gx, gy, gz):
-                self.set_gold_score(GOLD_SCORE)
                 return True, ("tp_goal_ok", {"gx": gx, "gy": gy, "gz": gz})
             return False, ("tp_goal_err", {})
 
@@ -898,8 +890,8 @@ LANG = {
         "btn_f6": "[F6] Premio ORO confirmado (500,000)",
         "btn_f8": "[F8] -15 Caos",
         "btn_f7": "[F7] +15 Orden",
-        "btn_f9": "[F9] Mantener vivos a los secundarios (5/5)",
-        "f9_ok": "Flags de muerte limpiados (5/5 secundarios vivos)!",
+        "btn_f9": "[F9] Secundarios vivos (Beta - puede fallar)",
+        "f9_ok": "Flags de NPC marcados (usalo antes del bar; puede fallar si ya entraste).",
         "btn_ac_on": "Anti-Crash: ON  (Guard + 2-Core + Prio)",
         "btn_ac_off": "Anti-Crash: OFF  (clic para activar)",
         "ac_on_msg": "Anti-Crash activado (DrawSprite Guard + 2-Core + Prioridad Alta).",
@@ -952,8 +944,8 @@ LANG = {
         "btn_f6": "[F6] Confirmed GOLD Prize (500,000)",
         "btn_f8": "[F8] -15 Chaos",
         "btn_f7": "[F7] +15 Order",
-        "btn_f9": "[F9] Keep All Patrons Alive (5/5)",
-        "f9_ok": "Death flags cleared (5/5 patrons alive)!",
+        "btn_f9": "[F9] Save Patrons (Beta - may be unreliable)",
+        "f9_ok": "NPC flags set (use before entering bar; may fail if already inside).",
         "btn_ac_on": "Anti-Crash: ON  (Guard + 2-Core + Prio)",
         "btn_ac_off": "Anti-Crash: OFF  (click to enable)",
         "ac_on_msg": "Anti-Crash enabled (DrawSprite Guard + 2-Core + High Priority).",
@@ -1011,7 +1003,7 @@ class CatherineOverlay:
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.6.0")
+        self.root.title("Catherine Classic Trainer v1.6.1")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
@@ -1305,21 +1297,24 @@ class CatherineOverlay:
     def _handle_hotkey(self, hk):
         if self._closing:
             return
-        if hk in (HK_INSERT, HK_F10):
-            self.toggle_expand()
-        elif hk == HK_F5:
-            self.do_f5()
-        elif hk == HK_F6:
-            self.do_f6()
-        elif hk == HK_F7:
-            self.do_f7()
-        elif hk == HK_F8:
-            self.do_f8()
-        elif hk == HK_F9:
-            self.do_f9()
-        elif hk == HK_F11:
-            self.do_f11()
-        self.last_refresh = 0.0
+        try:
+            if hk in (HK_INSERT, HK_F10):
+                self.toggle_expand()
+            elif hk == HK_F5:
+                self.do_f5()
+            elif hk == HK_F6:
+                self.do_f6()
+            elif hk == HK_F7:
+                self.do_f7()
+            elif hk == HK_F8:
+                self.do_f8()
+            elif hk == HK_F9:
+                self.do_f9()
+            elif hk == HK_F11:
+                self.do_f11()
+            self.last_refresh = 0.0
+        except Exception:
+            pass
 
     def _set_msg(self, msg):
         self.last_msg = msg
@@ -1328,7 +1323,7 @@ class CatherineOverlay:
     # --- Acciones ---
 
     def do_f5(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         now = time.time()
         if now - self.last_f5_time < F5_COOLDOWN:
@@ -1344,7 +1339,7 @@ class CatherineOverlay:
         beep(1200 if ok else 400, 75)
 
     def do_f11(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         now = time.time()
         if now - self.last_f11_time < F5_COOLDOWN:
@@ -1360,7 +1355,7 @@ class CatherineOverlay:
         beep(1300 if ok else 400, 75)
 
     def do_f6(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         if self.mem.set_gold_score(GOLD_SCORE):
             self._set_msg(self.t("f6_ok", score=GOLD_SCORE))
@@ -1370,7 +1365,7 @@ class CatherineOverlay:
             beep(400, 75)
 
     def do_f7(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         k = self.mem.get_karma()
         if k is not None:
@@ -1383,7 +1378,7 @@ class CatherineOverlay:
             beep(400, 75)
 
     def do_f8(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         k = self.mem.get_karma()
         if k is not None:
@@ -1410,7 +1405,7 @@ class CatherineOverlay:
         beep(1100 if new_state else 550, 60)
 
     def do_f9(self):
-        if not self.mem.handle:
+        if not self.mem.is_alive():
             return
         ok, key_or_msg = self.mem.save_all_patrons()
         msg = self.t(key_or_msg) if key_or_msg in LANG[self.lang] else key_or_msg
