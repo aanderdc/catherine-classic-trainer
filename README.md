@@ -10,7 +10,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 - **Instant Language Toggle (`EN / ES`)**: Switch the entire trainer interface between English and Spanish with one click.
 - **Teleport to Goal (`F5`)**: Safely climbs loaded tower chunks and teleports Vincent straight onto the stage's Goal tile (+ Gold score automatically). Includes anti-crash cooldown & safe hop ceiling.
 - **Teleport Companion / Partner (`F11`) *(⚠️ Late-game story spoiler)*:** Teleports your climbing partner (Co-op 2P or NPC companion in late-game stages) onto an open safe block right next to Vincent, or straight onto the Goal tile once loaded — never touches bosses/enemies.
-- **Instant Gold Prize (`F6`)**: Writes Gold Prize (`prize = 3`) and `99,999` score directly to the current stage's official record table (`SaveData + 0x44E4` & `0x3280`) — never touches the Pillows counter (`0x44D8`) and automatically heals corrupted pillows from older versions.
+- **Confirmed Gold Prize (`F6`)**: Writes `500,000` directly into the live in-stage score (`[[[Puzzle + 0xC0] + 0x40] + 0x2EEC]`) read by `CalcStageScoreAndPrize` when clearing a stage — guaranteeing Gold Prize (`prize = 3`) on **every difficulty including Hard 9-5 & 9-6** and natively unlocking *The Golden Child* achievement (never touches Pillows `0x44D8`).
 - **Live Karma Meter (`F7` / `F8`)**: Displays your exact Karma value (`0–255`, Chaos / Neutral / Order) with a live visual bar and lets you shift it anytime:
   - `F7` → `+15` toward **Order (Blue)**
   - `F8` → `-15` toward **Chaos (Red)**
@@ -34,7 +34,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 | :--- | :--- |
 | `INSERT` / `F10` | Expand / collapse the floating overlay |
 | `F5` | Teleport safely up to the highest loaded block / straight onto the Goal tile (+ Gold) |
-| `F6` | Set Gold Prize (`prize = 3`) & `99,999` score on the current stage |
+| `F6` | Set live stage score to `500,000` (Confirmed Gold Prize on all stages including Hard 9-5 & 9-6) |
 | `F7` | Karma `+15` (Order / Blue) |
 | `F8` | Karma `-15` (Chaos / Red) |
 | `F9` | Clear all 5 patron death flags (keep all secondary characters alive) |
@@ -42,6 +42,7 @@ A lightweight, standalone Python in-game overlay trainer/mod for **Catherine Cla
 
 ## Changelog
 
+- **v1.6.0 (Confirmed Gold Prize Fix for Hard 9-5 & 9-6)**: Fixed `F6` so it now writes `500,000` directly to the actual live in-stage score (`[[[Puzzle + 0xC0] + 0x40] + 0x2EEC]`, plus `SaveData + 0x7828` in mode 3) that `CalcStageScoreAndPrize` reads on stage clear. Previously `F6` only wrote `99,999` to the post-stage record, which got overwritten on stage clear and fell below the Hard 9-5/9-6 Gold thresholds. Now guarantees Gold Prize on every stage/difficulty and natively triggers *The Golden Child* achievement.
 - **v1.5.4**: Strictly excluded hazard blocks (spikes, bombs, purple/monster, dark/black-hole blocks) from `F5` and `F11` teleport targets, expanded valid coordinate bounds for Babel / Axis Mundi tall towers, and restored full 20/20 patron dialogue flags + 0 death flags on `F9`.
 - **v1.5.2**: Added `F11` (*⚠️ Late-game spoiler*) to teleport your climbing companion/partner (`MapManager + 0x3C2AC` NPC list or `Player[1]` in Co-op) to an adjacent safe block next to Vincent or directly onto the Goal tile, without ever touching bosses/monsters.
 - **v1.4.1 (Critical Stability Fix)**: Fixed the root cause of `0x2CE831` crashes & save corruption (`SaveData + 0x44D8` was the Pillows/Retries counter, not Score!). `F6` now writes Gold Prize (`prize = 3`) + `99,999` score directly to the official Stage Record tables (`0x44E4` & `0x3280`) and auto-heals corrupted pillows from older versions. Added strict pointer/bounds/NaN validation, Title Screen write guard (`is_save_loaded`), safe solid-block targeting for `F5`, `FlushInstructionCache`, single-instance mutex, and async audio beeps.

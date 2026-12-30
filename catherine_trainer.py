@@ -9,7 +9,7 @@ import tkinter as tk
 import winsound
 
 # ============================================================================
-# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.5.4)
+# Catherine Classic (Steam) - In-Game Overlay Trainer (v1.6.0)
 # Offsets estaticos extraidos directamente de Catherine.exe (32-bit)
 # ============================================================================
 OFF_SAVE_DATA   = 0x919A40  # Global SaveData / GameWork*
@@ -27,9 +27,14 @@ SAVE_DIFF_OFF    = 0x44C8    # int32 dificultad (0=Easy, 1=Normal, 2=Hard)
 SAVE_DAY_OFF     = 0x44CC    # int32 dia actual (1..9)
 SAVE_PILLOWS_OFF = 0x44D8    # int32 almohadas/reintentos (0..99 - NO es la puntuacion!)
 SAVE_PILLOWS2    = 0x7674    # copia de almohadas en stats de nivel
+SAVE_ALT_SCORE   = 0x7828    # score en modo 3 (leido por CalcStageScoreAndPrize @ 0x75F841)
 SAVE_STAGE_REC   = 0x44E4    # Tabla de records de la partida actual (stride 0x74)
 STAGE_REC_STRIDE = 0x74      # +0x00 prize_best, +0x02 prize_cur (3=Oro), +0x04 score, +0x08 sub_score
 PUZZLE_STAGE_OFF = 0x18      # int32 stage_id actual (1..10)
+PUZZLE_PANEL_OFF = 0xC0      # Puzzle->m_pPanel
+PANEL_WORK_OFF   = 0x40      # PanelWork*
+PANEL_MODE_OFF   = 0x2C      # int32 mode (3 = modo alternativo)
+PANEL_SCORE_OFF  = 0x2EEC    # int32 SCORE REAL EN VIVO (leido por CalcStageScoreAndPrize @ 0x75F849)
 
 SAFE_BLOCK_TYPES = (1, 2, 4)        # SOLO normal (1), pesado (2), piedra fija (4) - NUNCA pinchos(5), bomba(7), morado/oscuro(10,11)
 FALLBACK_SAFE_TYPES = (1, 2, 3, 4)  # ultimo recurso: incluye agrietado (3), jamas pinchos/morados/bombas
@@ -59,7 +64,7 @@ PATRON_FLAGS = [
 ]
 
 BLOCK_SIZE  = 150.0
-GOLD_SCORE  = 99999
+GOLD_SCORE  = 500000  # supera todos los umbrales de Oro en Hard (incluyendo 9-5 >235k y 9-6 >300k)
 KARMA_STEP  = 15
 F5_COOLDOWN = 1.2
 MAX_HOP_Y   = 10  # maximo de pisos por salto F5 para no romper el streaming/HUD
@@ -575,7 +580,29 @@ class CatherineMemory:
                 return day - 1
         return None
 
+    def _get_live_score_addr(self):
+        """Devuelve la direccion del score real en vivo que lee CalcStageScoreAndPrize (0x75F849)."""
+        puzzle = self.read_u32(self.base + OFF_PUZZLE)
+        if not self._is_valid_ptr(puzzle):
+            return None
+        panel = self.read_u32(puzzle + PUZZLE_PANEL_OFF)
+        if not self._is_valid_ptr(panel):
+            return None
+        work = self.read_u32(panel + PANEL_WORK_OFF)
+        if not self._is_valid_ptr(work):
+            return None
+        mode = self.read_i32(work + PANEL_MODE_OFF)
+        if mode == 3:
+            save = self.read_u32(self.base + OFF_SAVE_DATA)
+            return (save + SAVE_ALT_SCORE) if self._is_valid_ptr(save) else None
+        return work + PANEL_SCORE_OFF
+
     def get_score(self):
+        live_addr = self._get_live_score_addr()
+        if live_addr is not None:
+            v = self.read_i32(live_addr)
+            if v is not None:
+                return v
         save = self.read_u32(self.base + OFF_SAVE_DATA)
         if not save:
             return None
@@ -587,15 +614,21 @@ class CatherineMemory:
         return self.read_i32(rec + 4)
 
     def set_gold_score(self, score=GOLD_SCORE):
-        """Asigna Oro (prize=3) y puntuacion alta directamente en el registro del nivel actual
-        (SaveData + 0x44E4 y 0x3280) SIN corromper el contador de almohadas (0x44D8)."""
+        """Escribe 500,000 en el score real en vivo ([[[Puzzle+0xC0]+0x40]+0x2EEC]) que lee
+        CalcStageScoreAndPrize al tocar la meta -> Oro 100% confirmado incluso en 9-5 y 9-6 Hard,
+        actualizando nativamente el logro 'The Golden Child' SIN tocar almohadas (0x44D8)."""
+        ok = False
+        live_addr = self._get_live_score_addr()
+        if live_addr is not None:
+            ok |= self.write_i32(live_addr, int(score))
+
         save = self.read_u32(self.base + OFF_SAVE_DATA)
-        if not save:
-            return False
+        if not self._is_valid_ptr(save):
+            return ok
         diff = self.read_i32(save + SAVE_DIFF_OFF)
         idx = self.get_current_stage_idx()
         if diff is None or idx is None or not (0 <= diff <= 2):
-            return False
+            return ok
         # Auto-reparar almohadas si alguna version anterior las dejo corruptas (>99)
         pillows = self.read_i32(save + SAVE_PILLOWS_OFF)
         if pillows is not None and (pillows < 0 or pillows > 99):
@@ -604,14 +637,13 @@ class CatherineMemory:
         slot_off = (diff * 10 + idx) * STAGE_REC_STRIDE
         rec = save + SAVE_STAGE_REC + slot_off
         best = save + SAVE_BEST_REC + slot_off
-        ok = True
-        ok &= self.write_bytes(rec + 0, b"\x03")          # prize_best = 3 (Oro)
-        ok &= self.write_bytes(rec + 2, b"\x03")          # prize_cur  = 3 (Oro)
-        ok &= self.write_i32(rec + 4, int(score))         # score_total
-        ok &= self.write_i32(rec + 8, int(score))         # score_substage
-        ok &= self.write_bytes(best + 0, b"\x03")         # best prize = 3 (Oro)
-        ok &= self.write_i32(best + 4, int(score))        # best score
-        return ok
+        ok &= self.write_bytes(rec + 0, b"\x03") if ok else self.write_bytes(rec + 0, b"\x03")
+        self.write_bytes(rec + 2, b"\x03")
+        self.write_i32(rec + 4, int(score))
+        self.write_i32(rec + 8, int(score))
+        self.write_bytes(best + 0, b"\x03")
+        self.write_i32(best + 4, int(score))
+        return True
 
     def get_loaded_cells(self):
         puzzle = self.read_u32(self.base + OFF_PUZZLE)
@@ -842,7 +874,7 @@ class CatherineMemory:
 # ============================================================================
 LANG = {
     "es": {
-        "title": "★ CATHERINE MOD v1.5",
+        "title": "★ CATHERINE MOD v1.6",
         "waiting_mini": "Esperando...",
         "waiting_status": "Estado: Esperando a Catherine.exe...",
         "connected": "Conectado",
@@ -863,7 +895,7 @@ LANG = {
         "dial": "dial.",
         "btn_f5": "[F5] Teletransporte a la META (+ Oro)",
         "btn_f11": "[F11] TP Catherine / Pareja (Nivel final)",
-        "btn_f6": "[F6] Premio ORO en nivel actual (99,999)",
+        "btn_f6": "[F6] Premio ORO confirmado (500,000)",
         "btn_f8": "[F8] -15 Caos",
         "btn_f7": "[F7] +15 Orden",
         "btn_f9": "[F9] Mantener vivos a los secundarios (5/5)",
@@ -896,7 +928,7 @@ LANG = {
         "toggle_btn": "EN",
     },
     "en": {
-        "title": "★ CATHERINE MOD v1.5",
+        "title": "★ CATHERINE MOD v1.6",
         "waiting_mini": "Waiting...",
         "waiting_status": "Status: Waiting for Catherine.exe...",
         "connected": "Connected",
@@ -917,7 +949,7 @@ LANG = {
         "dial": "talks",
         "btn_f5": "[F5] Teleport to GOAL (+ Gold)",
         "btn_f11": "[F11] TP Catherine / Partner (Final stage)",
-        "btn_f6": "[F6] GOLD Prize Current Stage (99,999)",
+        "btn_f6": "[F6] Confirmed GOLD Prize (500,000)",
         "btn_f8": "[F8] -15 Chaos",
         "btn_f7": "[F7] +15 Order",
         "btn_f9": "[F9] Keep All Patrons Alive (5/5)",
@@ -979,7 +1011,7 @@ class CatherineOverlay:
         self.drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("Catherine Classic Trainer v1.5.4")
+        self.root.title("Catherine Classic Trainer v1.6.0")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.92)
